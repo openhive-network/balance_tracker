@@ -77,16 +77,34 @@ variables:
 # AIDEV branches (ai/*, session/*) and pushes to aidev/integration run no
 # pipeline: AIDEV verifies them through .aidev/project.yaml. A pipeline started
 # from the web UI or the API still runs on aidev/integration (e.g. for its MR).
-# The last two rules are the included Branch-Pipelines template's, which this
-# block replaces.
+# The last four rules are the included Branch-Pipelines template's two, which
+# this block replaces, each split by whether the ref is protected.
+#
+# RUNNER_TRUST selects the hive-builder pool: "trusted" (protected refs only)
+# on a protected ref, "untrusted" otherwise. common-ci-configuration's template
+# jobs carry $RUNNER_TRUST in their tags and treat it as "trusted" when unset,
+# so every allow rule must set it; every job here that sets its own tags lists
+# $RUNNER_TRUST too, since its list replaces the template's. Each untrusted rule
+# tests $CI_COMMIT_REF_PROTECTED != "true" itself rather than rely on rule order,
+# as ccc's scripts/python/check-runner-trust.py requires.
 workflow:
   rules:
   - if: $CI_COMMIT_BRANCH =~ /^(ai|session)\//
     when: never
   - if: $CI_COMMIT_BRANCH == "aidev/integration" && $CI_PIPELINE_SOURCE !~ /^(web|api)$/
     when: never
-  - if: $CI_COMMIT_TAG
-  - if: $CI_COMMIT_BRANCH
+  - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+    variables:
+      RUNNER_TRUST: "trusted"
+  - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED != "true"
+    variables:
+      RUNNER_TRUST: "untrusted"
+  - if: $CI_COMMIT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
+    variables:
+      RUNNER_TRUST: "trusted"
+  - if: $CI_COMMIT_BRANCH && $CI_COMMIT_REF_PROTECTED != "true"
+    variables:
+      RUNNER_TRUST: "untrusted"
 
 include:
 - template: Workflows/Branch-Pipelines.gitlab-ci.yml
@@ -188,6 +206,7 @@ extract-swagger-json:
   variables:
     INPUT_SQL_SWAGGER_FILE: "${CI_PROJECT_DIR}/endpoints/endpoint_schema.sql"
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
 
 # Python API client (hiveio-balance-api): generated, built, tested and published
@@ -200,6 +219,7 @@ generate_python_api_client:
   - job: extract-swagger-json
     artifacts: true
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
 
 # pip wheel copies the wheel onto PYTHON_API_DIST_DIR when that path is not a
@@ -229,6 +249,7 @@ build_python_api_client_wheel:
   - !reference [.python_api_package_build, script]
   - *python_api_dist_wheel_check
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
 
 generate-wax-spec:
@@ -246,6 +267,7 @@ generate-wax-spec:
   - job: extract-swagger-json
     artifacts: true
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
 
 prepare_haf_data:
@@ -261,6 +283,7 @@ prepare_haf_data:
     # Log the mapped variables
   - echo "Using HAF image:${HAF_IMAGE_NAME} (commit:${HAF_COMMIT})"
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
   - data-cache-storage
   - fast
@@ -317,6 +340,7 @@ prepare_haf_data:
     fi
     echo -e "\e[0Ksection_end:$(date +%s):build\r\e[0K"
   tags:
+  - $RUNNER_TRUST
   - bigjob
 
 docker-setup-docker-image-build:
@@ -523,6 +547,7 @@ sync:
   after_script: !reference [.haf_app_sync_cleanup, after_script]
   artifacts: !reference [.haf_app_sync_artifacts, artifacts]
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
   - data-cache-storage
   - fast
@@ -776,6 +801,7 @@ sync_with_mock_data:
     expire_in: 1 week
     when: always
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
   - data-cache-storage
   - fast
@@ -819,6 +845,7 @@ sync_with_mock_data:
     - docker/container-logs.tar.gz
     expire_in: 1 week
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
   - data-cache-storage
   - fast
@@ -874,6 +901,7 @@ sync_with_mock_data:
     . "${CI_PROJECT_DIR}/docker/venv/bin/activate"
     pip install -e "${CI_PROJECT_DIR}/tests_api"
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
   - data-cache-storage
   - fast
@@ -940,6 +968,7 @@ performance-test:
   extends: .test-with-docker-compose
   <<: *test-needs-sync
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
   - data-cache-storage
   - fast
@@ -1072,6 +1101,7 @@ test_python_api_wheel:
   - !reference [.python_api_package_base, before_script]
   - *python_api_dist_wheel_check
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
 
 # Calls one endpoint of the public API nodes through the wheel and its runtime
@@ -1098,6 +1128,7 @@ python_api_client_test:
   - pip install --index-url "${PYTHON_API_INDEX_URL}" ${PYTHON_API_PIP_EXTRA_ARGS} "${PYTHON_API_DIST_DIR}"/*.whl
   - python3 "${CI_PROJECT_DIR}/tests/python_api_client/call_endpoint.py"
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
 
 # Publish to registry.hive.blog - pull/retag/push only, no rebuild
@@ -1106,6 +1137,7 @@ publish_images:
   variables:
     PUBLISH_IMAGES: "balance_tracker postgrest-rewriter"
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
 
 deploy_python_api_packages_to_gitlab:
@@ -1123,6 +1155,7 @@ deploy_python_api_packages_to_gitlab:
   - *early_exit_check
   - !reference [.python_api_package_base, before_script]
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
 
 deploy-wax-spec-dev-package:
@@ -1156,6 +1189,7 @@ deploy-wax-spec-dev-package:
   - job: generate-wax-spec
     artifacts: true
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
 
 deploy-wax-spec-production-public-npm:
@@ -1186,6 +1220,7 @@ deploy-wax-spec-production-public-npm:
   - job: generate-wax-spec
     artifacts: true
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
 
 cleanup_haf_cache_manual:
@@ -1194,6 +1229,7 @@ cleanup_haf_cache_manual:
   variables:
     CLEANUP_PATH_PATTERN: "${DATA_CACHE_HAF_PREFIX}_*"
   tags:
+  - $RUNNER_TRUST
   - public-runner-docker
   - data-cache-storage
   - fast
