@@ -293,7 +293,9 @@ $$;
  * Deleting the slot's marker row first waits for every group still reading the
  * slot (attach_shared_batch locks it FOR SHARE); TRUNCATE then empties the slot in
  * this transaction, so no other session sees it half filled, and the ops are
- * analyzed as btracker_prefetch_operations analyzes the temp table.
+ * analyzed as btracker_prefetch_operations analyzes the temp table. The slot
+ * holds the operations btracker_prefetch_operations would stage: those of
+ * btracker_backend.staged_op_types(), of custom_json only the id='rc' ones.
  */
 CREATE OR REPLACE FUNCTION stage_shared_batch(_first INT, _last INT)
 RETURNS VOID
@@ -303,6 +305,9 @@ $$
 DECLARE
   __op_clear_null  INT := btracker_backend.op_clear_null_account_balance();
   __op_consolidate INT := btracker_backend.op_consolidate_treasury_balance();
+  __types          SMALLINT[] := btracker_backend.staged_op_types();
+  __custom_json    INT := btracker_backend.op_custom_json();
+  __rc             INT := btracker_backend.custom_json_rc();
   __stage_ts TIMESTAMPTZ := clock_timestamp();
   __slot SMALLINT;
   __ops TEXT;
@@ -337,8 +342,10 @@ BEGIN
      SELECT ho.id, hafd.operation_id_to_block_num(ho.id), ho.trx_in_block, ho.op_pos, ho.op_type_id,
             ho.body_value, ho.custom_json_type_id
      FROM hafd.operations ho
-     WHERE hafd.operation_id_to_block_num(ho.id) BETWEEN $1 AND $2', __ops)
-  USING _first, _last;
+     WHERE hafd.operation_id_to_block_num(ho.id) BETWEEN $1 AND $2
+       AND ho.op_type_id = ANY($3)
+       AND (ho.op_type_id <> $4 OR ho.custom_json_type_id = $5)', __ops)
+  USING _first, _last, __types, __custom_json, __rc;
   EXECUTE format('ANALYZE %s', __ops);
 
   -- btracker_backend.prefetch_account_clears' probe of a massive batch.

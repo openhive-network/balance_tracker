@@ -169,8 +169,9 @@ $$;
 
 -- Fills _btracker_clears_batch with one row per clearing op in [_from, _to]:
 -- (account_id, source_op, op_type_id, source_op_block). _btracker_ops_batch must hold
--- that range's operations (_batch_rows of them). A single-block batch (live) keeps the
--- previous batch's table (btracker_reset_batch_table), so the readers' plans stay cached.
+-- that range's staged operations, the clearing ones among them (_batch_rows of them). A
+-- single-block batch (live) keeps the previous batch's table (btracker_reset_batch_table),
+-- so the readers' plans stay cached.
 CREATE OR REPLACE FUNCTION btracker_backend.prefetch_account_clears(_from INT, _to INT, _batch_rows BIGINT)
 RETURNS VOID
 LANGUAGE 'plpgsql' VOLATILE
