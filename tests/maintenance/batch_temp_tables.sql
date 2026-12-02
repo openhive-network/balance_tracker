@@ -6,7 +6,8 @@
  *   - btracker_prefetch_operations over several blocks (massive sync) creates
  *     _btracker_ops_batch and _btracker_clears_batch again on every call;
  *   - over a single block (live) it keeps both tables (same OID, so the cached
- *     plans reading them stay valid) and they hold exactly that block's rows;
+ *     plans reading them stay valid) and they hold exactly that block's staged
+ *     rows (btracker_backend.staged_op_types(), tests/maintenance/staged_op_types.sql);
  *   - btracker_reset_batch_table drops a kept table that grew over its page
  *     bound, and the next single-block prefetch creates it again.
  *
@@ -28,11 +29,14 @@ DECLARE
   __clears_actual BIGINT;
 BEGIN
   SELECT array_agg(format('%s:%s:%s', o.id, o.op_type_id, md5(o.body_value::TEXT)) ORDER BY o.id) INTO __expected
-  FROM operations_view o WHERE o.block_num = _block;
+  FROM operations_view o
+  WHERE o.block_num = _block
+    AND o.op_type_id = ANY(btracker_backend.staged_op_types())
+    AND (o.op_type_id <> btracker_backend.op_custom_json() OR o.custom_json_type_id = btracker_backend.custom_json_rc());
   SELECT array_agg(format('%s:%s:%s', b.id, b.op_type_id, md5(b.body_value::TEXT)) ORDER BY b.id) INTO __actual
   FROM _btracker_ops_batch b;
   IF __expected IS NULL OR __actual IS DISTINCT FROM __expected THEN
-    RAISE EXCEPTION '%: _btracker_ops_batch holds % rows, block % has % operations',
+    RAISE EXCEPTION '%: _btracker_ops_batch holds % rows, block % has % operations to stage',
       _what, coalesce(cardinality(__actual), 0), _block, coalesce(cardinality(__expected), 0);
   END IF;
 

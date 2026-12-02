@@ -966,10 +966,13 @@ $$;
 /**
  * btracker_prefetch_operations()
  * ------------------------------
- * Pre-fetch all operations for a block range into a temporary table.
- * Called once per batch before the 11 process_* functions, which then
- * read from _btracker_ops_batch instead of scanning operations_view
- * independently (eliminating 10+ redundant view traversals per batch).
+ * Pre-fetch the operations of a block range the processing reads into a
+ * temporary table: those of btracker_backend.staged_op_types(), and of
+ * custom_json only the id='rc' ones (votes, comments and most custom_json, the
+ * bulk of a range, are left out). Called once per batch before the 11 process_*
+ * functions, which then read from _btracker_ops_batch instead of scanning
+ * operations_view independently (eliminating 10+ redundant view traversals per
+ * batch).
  * Also resolves the batch's balance-clearing ops into _btracker_clears_batch
  * (btracker_backend.prefetch_account_clears).
  *
@@ -987,6 +990,9 @@ LANGUAGE plpgsql VOLATILE
 AS
 $$
 DECLARE
+  __types       SMALLINT[] := btracker_backend.staged_op_types();
+  __custom_json INT := btracker_backend.op_custom_json();
+  __rc          INT := btracker_backend.custom_json_rc();
   __rows BIGINT;
 BEGIN
   IF btracker_reset_batch_table('_btracker_ops_batch', _from = _to) THEN
@@ -994,7 +1000,9 @@ BEGIN
     SELECT id, block_num, trx_in_block, op_pos, op_type_id,
            body_value, custom_json_type_id
     FROM operations_view
-    WHERE block_num BETWEEN _from AND _to;
+    WHERE block_num BETWEEN _from AND _to
+      AND op_type_id = ANY(__types)
+      AND (op_type_id <> __custom_json OR custom_json_type_id = __rc);
     GET DIAGNOSTICS __rows = ROW_COUNT;
   ELSE
     -- CREATE TABLE AS fills a 10k-block batch about 25% faster than an INSERT.
@@ -1002,7 +1010,9 @@ BEGIN
     SELECT id, block_num, trx_in_block, op_pos, op_type_id,
            body_value, custom_json_type_id
     FROM operations_view
-    WHERE block_num BETWEEN _from AND _to;
+    WHERE block_num BETWEEN _from AND _to
+      AND op_type_id = ANY(__types)
+      AND (op_type_id <> __custom_json OR custom_json_type_id = __rc);
     GET DIAGNOSTICS __rows = ROW_COUNT;
     ANALYZE _btracker_ops_batch;
   END IF;

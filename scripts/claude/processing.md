@@ -193,6 +193,17 @@ were before the batch, and from the batch's VESTS changes, which
 (like `_hbd_batch_rows`). Moving it after either step would make it count that
 step's operations twice (see `scripts/claude/processing/rc_delegations.md`).
 
+Both stagers of `_btracker_ops_batch`, `btracker_prefetch_operations` (temp table, serial
+massive sync and live) and `stage_shared_batch` (shared slot, concurrent massive sync), copy only
+the operation types of `btracker_backend.staged_op_types()` (`backend/shared/operation_types.sql`):
+the types of `hive.get_balance_impacting_operations()`, which `get_impacted_balances_batch`
+selects, and every `btracker_backend.op_*()` type the `process_*` readers select. Of
+`custom_json` they copy only `custom_json_type_id = btracker_backend.custom_json_rc()` (the
+`id='rc'` RC delegations). Votes, comments and most `custom_json`, the bulk of a range, are not
+staged. A reader of a new type needs its `op_*()` function in that list, or it reads nothing of
+it; `tests/maintenance/staged_op_types.sql` fails while an `op_*()` is missing. The staged row
+count is what `prefetch_account_clears` takes as the batch size.
+
 `balance_totals` (one row per NAI: `holders` = accounts with `balance > 0`, `total` =
 `SUM(balance)`) is updated by `process_block_range_balances` in the same statement that
 upserts `current_account_balances`, in massive sync and live alike. The `update_balance_totals`
@@ -220,7 +231,8 @@ is `db/parallel_sync.sql`, installed per schema. For each massive-sync range:
    schema (HAF detaching the context in it); a refused range takes the serial path unchanged.
 2. The range is staged once into UNLOGGED shared tables, two slots (`shared_batch_ops_<slot>`,
    `shared_batch_clears_<slot>`, `shared_batch_marker`) by `stage_shared_batch` on a worker
-   connection, usually while the previous batch's groups ran (staged ahead). It reads
+   connection, usually while the previous batch's groups ran (staged ahead), with the same type
+   filter as `btracker_prefetch_operations` (see "Step order and batch staging"). It reads
    `hafd.operations`/`hafd.accounts`, not the context's views, which a driver transaction that
    attaches or detaches the context holds locked.
 3. The processor groups (`processor_group_processors()`) run at once on up to N worker

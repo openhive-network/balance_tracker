@@ -57,7 +57,8 @@ tests/
 │   ├── history_key_order_switch.sql # custom.btracker_order_history_by_key: on when unset, honours on/off, rejects other values
 │   ├── balance_totals.sql     # balance_totals = aggregates of current_account_balances after sync, a live block, a fork rollback
 │   ├── history_op_type.sql    # stored op_type_id = hafd.operations.op_type_id; no extra tuple width
-│   ├── batch_temp_tables.sql  # per-batch temp tables: recreated per massive batch, kept (same OID, only the block's rows) across live blocks, recreated once over the page bound
+│   ├── batch_temp_tables.sql  # per-batch temp tables: recreated per massive batch, kept (same OID, only the block's staged rows) across live blocks, recreated once over the page bound
+│   ├── staged_op_types.sql    # staged_op_types() holds every op_*() and balance-impacting type; both stagers copy only those (custom_json only id='rc'), no votes/comments; the balance stages give the same state as from every op staged
 │   ├── withdraw_vesting_rate.sql # power-down rate rounding per hardfork era, through processing, and its one-off repair
 │   ├── rc_delegation_overflow.sql # hived's implicit RC delegation reduction after a power-down start, a weekly payout, a vesting delegation; delegate_rc around it; its one-off repair; an HF23 clear drops pending delegation returns (no cut at a later payout) and the repair of the returns earlier versions kept
 │   ├── power_down_without_vests.sql # a payout that leaves 0 VESTS ends the power-down; RC overflow at and after it; its one-off repair

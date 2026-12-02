@@ -297,6 +297,82 @@ BEGIN
 END;
 $$;
 
+-- The custom_json_type_id of id='rc' custom_json operations (RC delegations); NULL
+-- while HAF has seen none.
+CREATE OR REPLACE FUNCTION btracker_backend.custom_json_rc()
+RETURNS INT LANGUAGE plpgsql STABLE AS $$
+BEGIN
+  RETURN (SELECT id FROM hafd.custom_json_types WHERE custom_json_id = 'rc');
+END;
+$$;
+
+-- ----------------------------------------------------------------------------
+-- Staged operation types
+-- The op_type_ids the stagers of _btracker_ops_batch (btracker_prefetch_operations,
+-- stage_shared_batch) copy: the types HAF's balance collector handles, which
+-- get_impacted_balances_batch selects, and every op_*() above, the types the
+-- process_* readers select. Of custom_json only id='rc' operations are staged
+-- (btracker_backend.custom_json_rc). A reader of a type outside this set reads
+-- nothing of it: add its op_*() function to the list below.
+-- tests/maintenance/staged_op_types.sql fails while an op_*() is missing from it.
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION btracker_backend.staged_op_types()
+RETURNS SMALLINT[] LANGUAGE sql STABLE AS $$
+  SELECT array_agg(t.id ORDER BY t.id)::SMALLINT[]
+  FROM (
+    SELECT ot.id
+    FROM hafd.operation_types ot
+    WHERE ot.name IN (SELECT * FROM hive.get_balance_impacting_operations())
+
+    UNION
+
+    -- An array, not an IN list: each function is then called once, not per row.
+    SELECT unnest(ARRAY[
+      btracker_backend.op_transfer(),
+      btracker_backend.op_transfer_to_vesting(),
+      btracker_backend.op_withdraw_vesting(),
+      btracker_backend.op_set_withdraw_vesting_route(),
+      btracker_backend.op_fill_vesting_withdraw(),
+      btracker_backend.op_transfer_to_vesting_completed(),
+      btracker_backend.op_delayed_voting(),
+      btracker_backend.op_delegate_vesting_shares(),
+      btracker_backend.op_account_create_with_delegation(),
+      btracker_backend.op_return_vesting_delegation(),
+      btracker_backend.op_transfer_to_savings(),
+      btracker_backend.op_transfer_from_savings(),
+      btracker_backend.op_cancel_transfer_from_savings(),
+      btracker_backend.op_fill_transfer_from_savings(),
+      btracker_backend.op_interest(),
+      btracker_backend.op_claim_reward_balance(),
+      btracker_backend.op_author_reward(),
+      btracker_backend.op_curation_reward(),
+      btracker_backend.op_comment_reward(),
+      btracker_backend.op_comment_benefactor_reward(),
+      btracker_backend.op_recurrent_transfer(),
+      btracker_backend.op_fill_recurrent_transfer(),
+      btracker_backend.op_failed_recurrent_transfer(),
+      btracker_backend.op_escrow_transfer(),
+      btracker_backend.op_escrow_dispute(),
+      btracker_backend.op_escrow_release(),
+      btracker_backend.op_escrow_approved(),
+      btracker_backend.op_escrow_rejected(),
+      btracker_backend.op_hardfork_hive(),
+      btracker_backend.op_clear_null_account_balance(),
+      btracker_backend.op_consolidate_treasury_balance(),
+      btracker_backend.op_limit_order_create(),
+      btracker_backend.op_limit_order_create2(),
+      btracker_backend.op_limit_order_cancel(),
+      btracker_backend.op_limit_order_cancelled(),
+      btracker_backend.op_fill_order(),
+      btracker_backend.op_convert(),
+      btracker_backend.op_fill_convert_request(),
+      btracker_backend.op_proposal_pay(),
+      btracker_backend.op_custom_json()
+    ])
+  ) AS t(id)
+  WHERE t.id IS NOT NULL;
+$$;
+
 -- ----------------------------------------------------------------------------
 -- Vesting event kinds
 -- Semantic names for the `kind` discriminator stored in the vesting history /
