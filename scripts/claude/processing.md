@@ -204,6 +204,18 @@ staged. A reader of a new type needs its `op_*()` function in that list, or it r
 it; `tests/maintenance/staged_op_types.sql` fails while an `op_*()` is missing. The staged row
 count is what `prefetch_account_clears` takes as the batch size.
 
+HAF's shared operation stage (hive/haf#561) replaces the copy of a massive-sync batch it covers.
+`btracker_haf_staged_operations(_from, _to)` (`db/btracker_app.sql`) returns the relation
+`hive.app_attach_staged_operations` attaches, or NULL: on a HAF without that function, when
+`hive.operation_stage_op_types()` lacks a type of `staged_op_types()`, when a chunk of the range is
+not staged, and when the context's `hafd.contexts` row stays locked 100 ms (the first attach
+registers the context as a consumer by updating it). For a multi-block batch it covers,
+`btracker_prefetch_operations` makes `_btracker_ops_batch` a temp view over that relation with the
+same type filter (no copy, no ANALYZE; usable in that transaction only) and passes
+`prefetch_account_clears` a NULL row count, which keeps the clears on the `operations_view` index
+probe. A live block, and any batch the stage does not cover, is copied as before.
+`btracker_reset_batch_table` drops such a view.
+
 `balance_totals` (one row per NAI: `holders` = accounts with `balance > 0`, `total` =
 `SUM(balance)`) is updated by `process_block_range_balances` in the same statement that
 upserts `current_account_balances`, in massive sync and live alike. The `update_balance_totals`
@@ -234,7 +246,11 @@ is `db/parallel_sync.sql`, installed per schema. For each massive-sync range:
    connection, usually while the previous batch's groups ran (staged ahead), with the same type
    filter as `btracker_prefetch_operations` (see "Step order and batch staging"). It reads
    `hafd.operations`/`hafd.accounts`, not the context's views, which a driver transaction that
-   attaches or detaches the context holds locked.
+   attaches or detaches the context holds locked. A range HAF's operation stage covers is not
+   staged (no slot): each group's `btracker_prefetch_operations` reads the stage instead.
+   `begin_parallel_range` attaches the stage over the range in the driver's transaction, which
+   registers the context as a consumer (a worker would wait for the driver's lock on the
+   context's row) and keeps the range's chunks from being dropped until the batch commits.
 3. The processor groups (`processor_group_processors()`) run at once on up to N worker
    connections, each group in its own transaction committing its writes with its
    `processor_group_progress` row; a group reads the slot through temp views named

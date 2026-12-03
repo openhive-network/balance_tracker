@@ -169,7 +169,8 @@ $$;
 
 -- Fills _btracker_clears_batch with one row per clearing op in [_from, _to]:
 -- (account_id, source_op, op_type_id, source_op_block). _btracker_ops_batch must hold
--- that range's staged operations, the clearing ones among them (_batch_rows of them). A
+-- that range's staged operations, the clearing ones among them (_batch_rows of them, NULL
+-- when not counted: a batch read from HAF's operation stage, which is probed). A
 -- single-block batch (live) keeps the previous batch's table (btracker_reset_batch_table),
 -- so the readers' plans stay cached.
 CREATE OR REPLACE FUNCTION btracker_backend.prefetch_account_clears(_from INT, _to INT, _batch_rows BIGINT)
@@ -184,7 +185,7 @@ DECLARE
   -- _btracker_ops_batch; a larger one (massive sync) probes operations_view through HAF's
   -- (op_type_id, block_num) index instead: a scan of the unindexed batch cost 0.5-0.7 s
   -- on a 10k-block batch, the probe milliseconds - still far more than a live block's scan.
-  __scan_batch    BOOLEAN := _batch_rows <= 5000;
+  __scan_batch    BOOLEAN := COALESCE(_batch_rows <= 5000, FALSE);
 BEGIN
   IF NOT btracker_reset_batch_table('_btracker_clears_batch', _from = _to) THEN
     CREATE TEMP TABLE _btracker_clears_batch(
