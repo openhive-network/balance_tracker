@@ -106,7 +106,9 @@ AIDEV runs `tests/rewriter/test_argument_map.py` (files only) in its quick slot 
 AIDEV runs the same script as the `parallel` step of full/canary, right after `sync`, while
 the serial schema holds exactly the serial sync's output. Installing a second instance repoints
 the shared `btracker_backend` views at it, so the script reinstalls the serial schema before it
-uninstalls `hafbe_bal`. A processor added to `btracker_massive_processing` but to no group in
+uninstalls `hafbe_bal`; that cleanup's output goes to a scratch file, shown only if the cleanup
+fails, and the script's last line is `PASS` or `FAIL: exit N after line L: <command>`, so the
+step's 40-line tail keeps the failure. A processor added to `btracker_massive_processing` but to no group in
 `db/parallel_sync.sql` makes it fail (its tables differ).
 
 ### Pipeline Stages

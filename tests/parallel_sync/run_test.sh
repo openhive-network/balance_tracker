@@ -23,7 +23,7 @@
 # URL connects as a role that may install the application (haf_admin); DIR holds the sources to
 # install from (scripts/, db/, ...), by default this checkout.
 
-set -euo pipefail
+set -eEuo pipefail
 
 SOURCE_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 POSTGRES_URL=""
@@ -131,17 +131,37 @@ if [ ! -f "$SOURCE_DIR/scripts/set_version_in_sql.pgsql" ]; then
     bash "$SOURCE_DIR/scripts/generate_version_sql.sh" "$SOURCE_DIR"
 fi
 
+# Under set -e the first ERR is the command that ends the script (-E: also inside functions).
+failed_command=""
+trap '[ -n "$failed_command" ] || failed_command="line $LINENO: $BASH_COMMAND"' ERR
+
+# Its output goes to a file, printed only if it fails: the uninstall's NOTICE list would push the
+# failure out of the tail a caller keeps. The last line names how the test ended.
 cleanup() {
-    local pid
+    local rc=$? pid log
     for pid in "$driver_pid" "$sampler_pid"; do
-        [ -n "$pid" ] && kill -9 "$pid" 2> /dev/null && wait "$pid" 2> /dev/null
+        if [ -n "$pid" ]; then kill -9 "$pid" 2> /dev/null || true; wait "$pid" 2> /dev/null || true; fi
     done
     [ -n "$locker_pid" ] && release_lock
-    [ -n "$installed" ] || return 0
-    echo "== reinstall $SERIAL_SCHEMA, uninstall $SCHEMA"
-    bash -e "$SOURCE_DIR/scripts/install_app.sh" --postgres-url="$POSTGRES_URL" --schema="$SERIAL_SCHEMA" > /dev/null
-    q -c "SET ROLE btracker_owner; SELECT hive.app_unregister('$APP') FROM hafd.applications WHERE name = '$APP'" > /dev/null
-    bash "$SOURCE_DIR/scripts/uninstall_app.sh" --postgres-url="$POSTGRES_URL" --schema="$SCHEMA" > /dev/null
+    if [ -n "$installed" ]; then
+        log="$(mktemp)"
+        echo "== reinstall $SERIAL_SCHEMA, uninstall $SCHEMA"
+        if bash -e "$SOURCE_DIR/scripts/install_app.sh" --postgres-url="$POSTGRES_URL" --schema="$SERIAL_SCHEMA" > "$log" 2>&1 \
+            && q -c "SET ROLE btracker_owner; SELECT hive.app_unregister('$APP') FROM hafd.applications WHERE name = '$APP'" >> "$log" 2>&1 \
+            && bash "$SOURCE_DIR/scripts/uninstall_app.sh" --postgres-url="$POSTGRES_URL" --schema="$SCHEMA" >> "$log" 2>&1; then
+            rm -f "$log"
+        else
+            tail -20 "$log"
+            echo "FAIL: the reinstall of $SERIAL_SCHEMA or the uninstall of $SCHEMA failed (output in $log)"
+            [ "$rc" -ne 0 ] || rc=1
+        fi
+    fi
+    if [ "$rc" -eq 0 ]; then
+        echo "PASS"
+    else
+        echo "FAIL: exit $rc${failed_command:+ after $failed_command}"
+    fi
+    exit "$rc"
 }
 trap cleanup EXIT
 
