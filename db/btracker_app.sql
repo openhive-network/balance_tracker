@@ -936,6 +936,9 @@ $$;
  * less than scanning a larger heap, and the bound still holds the largest live
  * blocks (~1,000 operations, ~35 pages).
  *
+ * A temp view of that name (a batch read from HAF's operation stage,
+ * btracker_prefetch_operations) is dropped and never kept.
+ *
  * @param _table  Temp table name
  * @param _keep   Keep an existing table (live, single-block processing);
  *                FALSE drops it (massive sync, whose batches vary in size and
@@ -952,6 +955,11 @@ DECLARE
   __max_kept_pages CONSTANT INT := 64;
   __table REGCLASS := to_regclass('pg_temp.' || quote_ident(_table));
 BEGIN
+  IF __table IS NOT NULL AND (SELECT c.relkind FROM pg_class c WHERE c.oid = __table) = 'v' THEN
+    EXECUTE format('DROP VIEW pg_temp.%I', _table);
+    RETURN FALSE;
+  END IF;
+
   IF _keep AND __table IS NOT NULL
      AND pg_relation_size(__table) <= __max_kept_pages * current_setting('block_size')::INT THEN
     EXECUTE format('DELETE FROM %s', __table);
@@ -960,6 +968,56 @@ BEGIN
 
   EXECUTE format('DROP TABLE IF EXISTS pg_temp.%I', _table);
   RETURN FALSE;
+END
+$$;
+
+/**
+ * btracker_haf_staged_operations()
+ * --------------------------------
+ * The relation over HAF's shared operation stage (hive/haf#561,
+ * hive.app_attach_staged_operations) holding the operations of _from.._to, to
+ * be read in the calling transaction only; NULL when the stage does not cover
+ * the range, and the caller then stages it from operations_view itself. NULL on
+ * a HAF without the stage, when the stage leaves out a type of
+ * btracker_backend.staged_op_types(), when a chunk of the range is not staged,
+ * and when the context's row in hafd.contexts stays locked past
+ * __lock_wait (100 ms): the first attach registers the context as a consumer of the
+ * stage by updating that row, which the driver's transaction holds while it
+ * waits for the worker connections of the concurrent sync (begin_parallel_range
+ * registers it from the driver's transaction instead).
+ */
+CREATE OR REPLACE FUNCTION btracker_haf_staged_operations(_from INT, _to INT)
+RETURNS REGCLASS
+LANGUAGE plpgsql VOLATILE
+AS
+$$
+DECLARE
+  __lock_wait CONSTANT TEXT := '100ms';
+  __lock_timeout TEXT := current_setting('lock_timeout');
+  __covers_types BOOLEAN;
+  __stage REGCLASS;
+BEGIN
+  IF NOT EXISTS (
+    SELECT FROM pg_proc p
+    WHERE p.pronamespace = 'hive'::REGNAMESPACE AND p.proname = 'app_attach_staged_operations'
+  ) THEN
+    RETURN NULL;
+  END IF;
+
+  EXECUTE 'SELECT $1 <@ hive.operation_stage_op_types()' INTO __covers_types USING btracker_backend.staged_op_types();
+  IF NOT __covers_types THEN
+    RETURN NULL;
+  END IF;
+
+  BEGIN
+    PERFORM set_config('lock_timeout', __lock_wait, true);
+    EXECUTE format('SELECT hive.app_attach_staged_operations(%L, $1, $2)', current_schema()) INTO __stage USING _from, _to;
+    PERFORM set_config('lock_timeout', __lock_timeout, true);
+  EXCEPTION WHEN lock_not_available THEN
+    RAISE NOTICE 'btracker: the context row stayed locked, blocks %..% are staged without HAF''s operation stage', _from, _to;
+    RETURN NULL;
+  END;
+  RETURN __stage;
 END
 $$;
 
@@ -981,6 +1039,11 @@ $$;
  * cached plans of its readers like a DROP does. The table is analyzed whenever
  * it is created, so massive sync analyzes every batch.
  *
+ * A multi-block batch that HAF's operation stage covers
+ * (btracker_haf_staged_operations) is not copied: _btracker_ops_batch is then a
+ * temp view of the same operations over the stage, usable in this transaction
+ * only, and the clears are probed (prefetch_account_clears, given no row count).
+ *
  * @param _from  First block number in range
  * @param _to    Last block number in range
  */
@@ -994,8 +1057,21 @@ DECLARE
   __custom_json INT := btracker_backend.op_custom_json();
   __rc          INT := btracker_backend.custom_json_rc();
   __rows BIGINT;
+  __stage REGCLASS;
 BEGIN
-  IF btracker_reset_batch_table('_btracker_ops_batch', _from = _to) THEN
+  IF _from < _to THEN
+    __stage := btracker_haf_staged_operations(_from, _to);
+  END IF;
+
+  IF __stage IS NOT NULL THEN
+    PERFORM btracker_reset_batch_table('_btracker_ops_batch', FALSE);
+    EXECUTE format(
+      'CREATE TEMP VIEW _btracker_ops_batch AS
+       SELECT id, block_num, trx_in_block, op_pos, op_type_id, body_value, custom_json_type_id
+       FROM %s
+       WHERE op_type_id = ANY(%L::SMALLINT[])
+         AND (op_type_id <> %L OR custom_json_type_id = %L)', __stage, __types, __custom_json, __rc);
+  ELSIF btracker_reset_batch_table('_btracker_ops_batch', _from = _to) THEN
     INSERT INTO _btracker_ops_batch
     SELECT id, block_num, trx_in_block, op_pos, op_type_id,
            body_value, custom_json_type_id

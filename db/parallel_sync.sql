@@ -201,6 +201,10 @@ $$;
 -- _btracker_clears_batch are temp views of the slot's tables, which the process_*
 -- functions read as they read the temp tables (pg_temp is searched first).
 --
+-- A batch HAF's operation stage covers (hive/haf#561) is not staged here: each
+-- group reads the stage (btracker_prefetch_operations), and the slots hold only
+-- batches it does not cover.
+--
 -- The staging reads hafd.operations and hafd.accounts, never the context's views:
 -- when HAF attaches or detaches the context, the driver's transaction recreates
 -- those views and holds them locked while it waits for the staging, which would
@@ -296,6 +300,9 @@ $$;
  * analyzed as btracker_prefetch_operations analyzes the temp table. The slot
  * holds the operations btracker_prefetch_operations would stage: those of
  * btracker_backend.staged_op_types(), of custom_json only the id='rc' ones.
+ * Also a no-op when HAF's operation stage covers the range
+ * (btracker_haf_staged_operations): no slot holds it then, and each group's
+ * btracker_prefetch_operations reads the stage instead.
  */
 CREATE OR REPLACE FUNCTION stage_shared_batch(_first INT, _last INT)
 RETURNS VOID
@@ -322,6 +329,10 @@ BEGIN
     SELECT FROM unnest(processor_groups()) AS g (name)
     WHERE NOT EXISTS (SELECT FROM processor_group_progress p WHERE p.group_name = g.name AND p.first_block = _first)
   ) THEN
+    RETURN;
+  END IF;
+  IF btracker_haf_staged_operations(_first, _last) IS NOT NULL THEN
+    RAISE NOTICE 'btracker stage shared staging <%, %>: read from HAF''s operation stage', _first, _last;
     RETURN;
   END IF;
   -- One staging at a time chooses and fills a slot: a coordinator that died can leave one running.
@@ -514,6 +525,12 @@ $$;
  *     workers' reads or writes would wait for (HAF detaching the context in it
  *     recreates the views and drops the tables' triggers): the driver waits for
  *     the workers, so they would never get it.
+ * Returning TRUE, it attaches HAF's operation stage over the range
+ * (btracker_haf_staged_operations) and ignores the result: that registers the
+ * context as a consumer of the stage in the transaction that holds its row in
+ * hafd.contexts, which a worker cannot do (it would wait for this transaction),
+ * and keeps the chunks covering the range from being dropped while the groups
+ * read them.
  */
 CREATE OR REPLACE FUNCTION begin_parallel_range(_first INT, _last INT)
 RETURNS BOOLEAN
@@ -545,6 +562,7 @@ BEGIN
 
   -- Session-scoped, as btracker_massive_processing sets it.
   PERFORM set_config('synchronous_commit', 'OFF', false);
+  PERFORM btracker_haf_staged_operations(_first, _last);
   RETURN TRUE;
 END
 $$;
