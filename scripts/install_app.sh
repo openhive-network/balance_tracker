@@ -245,7 +245,17 @@ psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET SEARCH_PATH TO ${BTRACKER_S
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET SEARCH_PATH TO ${BTRACKER_SCHEMA};" -f "$SCRIPTPATH/../endpoints/other/get_btracker_version.sql"
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET SEARCH_PATH TO ${BTRACKER_SCHEMA};" -f "$SCRIPTPATH/../endpoints/other/get_total_value_locked.sql"
 
-psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET SEARCH_PATH TO ${BTRACKER_SCHEMA};" -f "$SCRIPTPATH/set_version_in_sql.pgsql"
+# A published image carries its commit in BTRACKER_GIT_HASH (stamped into the image config,
+# so an image reused across commits still names the one it was published for).
+if [ -n "${BTRACKER_GIT_HASH:-}" ]; then
+  if [[ ! "$BTRACKER_GIT_HASH" =~ ^[0-9a-f]{7,64}$ ]]; then
+    echo "ERROR: BTRACKER_GIT_HASH '$BTRACKER_GIT_HASH' is not a hex commit hash"
+    exit 1
+  fi
+  psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET SEARCH_PATH TO ${BTRACKER_SCHEMA}; TRUNCATE TABLE version; INSERT INTO version(git_hash) VALUES ('$BTRACKER_GIT_HASH');"
+elif [ -f "$SCRIPTPATH/set_version_in_sql.pgsql" ]; then
+  psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET SEARCH_PATH TO ${BTRACKER_SCHEMA};" -f "$SCRIPTPATH/set_version_in_sql.pgsql"
+fi
 
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET ROLE btracker_owner;GRANT USAGE ON SCHEMA ${BTRACKER_SCHEMA} to btracker_user;"
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET ROLE btracker_owner;GRANT USAGE ON SCHEMA btracker_endpoints to btracker_user;"
