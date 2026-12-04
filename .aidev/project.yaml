@@ -149,11 +149,13 @@ verification:
 # `inputs` are what each Dockerfile COPYs (the main image's version-calculcation stage
 # copies the whole context, but only endpoints/ and the version SQL leave it), so a
 # promote touching none of them re-tags the previous digest instead of building. The
-# main image names its commit through `stamp_env`, which install_app.sh writes into the
-# version table; a build arg would go stale on a reused image. API_VERSION is not passed:
-# CI takes it from `git describe --tags`, which a publish cannot compute, so the published
-# OpenAPI version is the Dockerfile default 0.0.0-dev. The other CI build args are OCI
-# labels only and stay unset. No `stable` channel: develop is reached by merge request.
+# main image names its commit and its OpenAPI version (CI's API_VERSION, `git describe
+# --tags`) through `stamp_env`, which install_app.sh writes into the version table and the
+# OpenAPI document; a build arg would go stale on a reused image, or change the build
+# identity on every commit. The rewriter's API_VERSION is only its
+# org.opencontainers.image.version label, which a stamp cannot set, so it stays 0.0.0-dev.
+# The other CI build args are OCI labels only and stay unset. No `stable` channel: develop
+# is reached by merge request.
 publish:
   images:
     - name: balance-tracker
@@ -177,7 +179,9 @@ publish:
         - tests/mocks
         - docker/scripts/block-processing-healthcheck.sh
         - docker/scripts/docker_entrypoint.sh
-      stamp_env: {BTRACKER_GIT_HASH: "${AIDEV_COMMIT_SHA}"}
+      stamp_env:
+        BTRACKER_GIT_HASH: "${AIDEV_COMMIT_SHA}"
+        BTRACKER_API_VERSION: "${AIDEV_COMMIT_DESCRIBE}"
     - name: postgrest-rewriter
       repository: registry.gitlab.syncad.com/hive/balance_tracker/postgrest-rewriter
       dockerfile: Dockerfile.rewriter

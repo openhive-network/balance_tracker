@@ -111,7 +111,24 @@ echo "Installing app..."
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -f "$SCRIPTPATH/../db/builtin_roles.sql"
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET ROLE btracker_owner;CREATE SCHEMA IF NOT EXISTS ${BTRACKER_SCHEMA} AUTHORIZATION btracker_owner;"
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET custom.is_forking = '$IS_FORKING'; SET custom.app_name = '$APP_LOCK_NAME'; SET SEARCH_PATH TO ${BTRACKER_SCHEMA};" -f "$SCRIPTPATH/../db/btracker_app.sql"
-psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET custom.swagger_url = '$SWAGGER_URL'; SET SEARCH_PATH TO ${BTRACKER_SCHEMA};" -f "$SCRIPTPATH/../endpoints/endpoint_schema.sql"
+# A published image carries its OpenAPI version in BTRACKER_API_VERSION (stamped into the
+# image config, like BTRACKER_GIT_HASH below); without it the version baked at build stays.
+endpoint_schema_sql () {
+  if [ -n "${BTRACKER_API_VERSION:-}" ]; then
+    sed -e 's|"version": "[^"]*"|"version": "'"$BTRACKER_API_VERSION"'"|' \
+        -e 's|^  version: .*|  version: '"$BTRACKER_API_VERSION"'|' "$SCRIPTPATH/../endpoints/endpoint_schema.sql"
+  else
+    cat "$SCRIPTPATH/../endpoints/endpoint_schema.sql"
+  fi
+}
+if [ -n "${BTRACKER_API_VERSION:-}" ] && [[ ! "$BTRACKER_API_VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._+/-]*$ ]]; then
+  echo "ERROR: BTRACKER_API_VERSION '$BTRACKER_API_VERSION' is not a version string (git describe --tags)"
+  exit 1
+fi
+(
+  set -o pipefail
+  endpoint_schema_sql | psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET custom.swagger_url = '$SWAGGER_URL'; SET SEARCH_PATH TO ${BTRACKER_SCHEMA};" -f -
+)
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET SEARCH_PATH TO ${BTRACKER_SCHEMA};" -f "$SCRIPTPATH/../endpoints/types/coin_type.sql"
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET SEARCH_PATH TO ${BTRACKER_SCHEMA};" -f "$SCRIPTPATH/../endpoints/types/granularity.sql"
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on  -c "SET SEARCH_PATH TO ${BTRACKER_SCHEMA};" -f "$SCRIPTPATH/../endpoints/types/sort_direction.sql"

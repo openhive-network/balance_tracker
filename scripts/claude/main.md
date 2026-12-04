@@ -390,8 +390,10 @@ them re-tags the previous digest. Adding a COPY to either Dockerfile means addin
 The publish builds from a `git archive` export with no `.git`, so `scripts/generate_version_sql.sh` writes an
 `unspecified` version file there. The main image names its commit in the `BTRACKER_GIT_HASH` environment
 variable, stamped into the image config per commit; `scripts/install_app.sh` writes it into the `version` table
-and uses `set_version_in_sql.pgsql` only when it is unset. The published OpenAPI version stays `0.0.0-dev`
-(CI's `git describe --tags` has no publish equivalent).
+and uses `set_version_in_sql.pgsql` only when it is unset. Likewise `BTRACKER_API_VERSION` is stamped with
+`git describe --tags` of the commit (CI's `API_VERSION`), and install_app.sh writes it into the OpenAPI document
+(`btracker_endpoints.root()`) in place of the version baked at build (`0.0.0-dev`); with no reachable tag it is
+not stamped and the baked version stays. The rewriter image's `org.opencontainers.image.version` label stays `0.0.0-dev`.
 
 ## Data Model Summary
 
