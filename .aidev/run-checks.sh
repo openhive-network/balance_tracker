@@ -56,15 +56,23 @@
 #                     (the schema's) fails and leaves the row; with the entry
 #                     procedure dropped the block processor is refused its lock
 #                     (skipped, with the reason, on a HAF without haf#403/haf#454)
+#   - tavern-mock     CI's pattern-test-with-mock-data: tests/mocks/install_mock_data.sh
+#                     into the clone (mock blocks from 90,000,000 in hafd.blocks and
+#                     hafd.operations), those blocks processed on top of the synced
+#                     chain, then tests/tavern/patterns-mock as tavern runs
+#                     patterns-mainnet (tavern-mock.xml); skipped, naming them, where
+#                     the consumer may not write the hafd tables the mock install
+#                     writes. The clone keeps the mock blocks: order it after every
+#                     step that expects the chain to end at block 5,000,000
 #   - uninstall       scripts/uninstall_app.sh, then the context and schemas are gone,
 #                     then install again from scratch
 #
 # Every step after install needs the shared HAF (sandbox.external haf, provider
 # haf/haf); the clone is dropped when the script exits, pass or fail. sync needs
-# install; parallel, parity, regression, maintenance, tavern and rewriter need sync. Reports go
-# to test-results/<suite>/: junit.xml (one case per step) plus tavern.xml and
-# rewriter.xml. A step exiting with SKIPPED is reported skipped, its log's last line
-# the reason.
+# install; parallel, parity, regression, maintenance, tavern, rewriter and tavern-mock
+# need sync. Reports go to test-results/<suite>/: junit.xml (one case per step) plus
+# tavern.xml, tavern-mock.xml and rewriter.xml. A step exiting with SKIPPED is reported
+# skipped, its log's last line the reason.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
@@ -231,18 +239,25 @@ current_block() {
     q -Atc "select hive.app_get_current_block_num('$SCHEMA')"
 }
 
+# process_blocks_to BLOCK: the candidate's block processing up to BLOCK, as the
+# production image's scripts/process_blocks.sh runs it.
+process_blocks_to() {
+    local block
+    haf_app_driver.py --app="$APP_NAME" \
+        --postgres-url="$BTRACKER_TEST_DB_URL?application_name=btracker_block_processing&options=-c%20role%3Dbtracker_owner" \
+        --lock=balance_tracker --stop-at-block="$1" --startup-marker='' \
+        --server-messages=WARNING || return 1
+    block="$(current_block)" || return 1
+    echo "processed up to block $block"
+    [ "$block" -ge "$1" ] || { echo "expected block $1"; return 1; }
+}
+
 # The candidate's own block processing over the clone's chain, as the production
 # image's scripts/process_blocks.sh runs it, then the post-replay finalisation CI's
 # sync job runs (in CI the massive stage never turns live).
 sync_blocks() {
-    local block unlogged
-    haf_app_driver.py --app="$APP_NAME" \
-        --postgres-url="$BTRACKER_TEST_DB_URL?application_name=btracker_block_processing&options=-c%20role%3Dbtracker_owner" \
-        --lock=balance_tracker --stop-at-block="$STOP_AT_BLOCK" --startup-marker='' \
-        --server-messages=WARNING || return 1
-    block="$(current_block)" || return 1
-    echo "processed up to block $block"
-    [ "$block" -ge "$STOP_AT_BLOCK" ] || { echo "expected block $STOP_AT_BLOCK"; return 1; }
+    local unlogged
+    process_blocks_to "$STOP_AT_BLOCK" || return 1
     # The massive sync ANALYZEs the history tables itself (no HAF vacuum request);
     # checked before finalize and the ANALYZE below can do it instead.
     q -Atc "SELECT relname FROM pg_stat_user_tables WHERE schemaname = '$SCHEMA'
@@ -381,6 +396,30 @@ registry() {
     registered_as "$APP_NAME"
 }
 
+# The hafd tables tests/mocks/install_mock_data.sh writes, with the privilege it
+# needs on each.
+MOCK_WRITES="('hafd.blocks', 'INSERT'), ('hafd.operations', 'INSERT'), ('hafd.custom_json_types', 'INSERT'),
+             ('hafd.accounts', 'INSERT'), ('hafd.applied_hardforks', 'INSERT'),
+             ('hafd.hive_state', 'UPDATE'), ('hafd.contexts', 'UPDATE')"
+
+# CI's pattern-test-with-mock-data in the clone: the mock blocks (block 90,000,000
+# on) inserted into HAF's base tables, processed on top of the synced 5M blocks,
+# then tests/tavern/patterns-mock. The clone keeps the mock blocks, so this runs
+# after every step that expects the chain to end at block 5,000,000.
+mock_patterns() {
+    local missing last
+    missing="$(q -Atc "SELECT string_agg(p || ' on ' || t, ', ') FROM (VALUES $MOCK_WRITES) w(t, p)
+                        WHERE NOT has_table_privilege(t, p)")" || return 1
+    if [ -n "$missing" ]; then
+        echo "the shared HAF's haf_shared_consumer lacks $missing, which tests/mocks/install_mock_data.sh needs (granted by provider haf/haf)"
+        return "$SKIPPED"
+    fi
+    bash tests/mocks/install_mock_data.sh --url="$BTRACKER_TEST_DB_URL" || return 1
+    last="$(q -Atc "SELECT max_block FROM btracker_backend.get_mock_block_range()")" || return 1
+    process_blocks_to "$last" || return 1
+    python3 .aidev/btracker_tavern.py "$out" patterns-mock
+}
+
 uninstall() {
     local left
     (cd "$stage" && bash scripts/uninstall_app.sh --postgres-url="$BTRACKER_TEST_DB_URL") || return 1
@@ -407,6 +446,7 @@ for s in "$@"; do
         regression) step regression needs_sync regression ;;
         tavern) step tavern needs_sync python3 .aidev/btracker_tavern.py "$out" ;;
         rewriter) step rewriter needs_sync python3 .aidev/btracker_rewriter.py "$out" ;;
+        tavern-mock) step tavern-mock needs_sync mock_patterns ;;
         reinstall) step reinstall needs_clone reinstall ;;
         registry) step registry needs_clone registry ;;
         uninstall) step uninstall needs_clone uninstall ;;

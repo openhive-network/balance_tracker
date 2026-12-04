@@ -94,9 +94,15 @@ sandbox:
 # upgrade in place and an uninstall followed by a fresh install (CI's
 # setup-scripts-test). The rewriter step runs against the rewriter stack above;
 # where neither that stack nor a docker daemon is offered it reports skipped,
-# naming that reason.
-# CI's mock-data patterns, JMeter benchmarks and python api client tests aren't
-# bound; see .aidev/README.md.
+# naming that reason. full and canary then run CI's mock-data patterns
+# (tavern-mock: tests/mocks' blocks from 90,000,000 inserted into the clone and
+# processed, then tests/tavern/patterns-mock), after every step that expects the
+# chain to end at block 5,000,000; it reports skipped, naming them, while the
+# shared HAF's consumer may not write the hafd tables the mock install writes
+# (on 2026-12-04 it lacked INSERT on hafd.custom_json_types, hafd.accounts and
+# hafd.applied_hardforks). baseline does not run it: it measures the base tree.
+# CI's JMeter benchmarks and python api client tests aren't bound; see
+# .aidev/README.md.
 #
 # `full` and `canary` declare a 1800s wall: without one the 900s default
 # applies, and the sync step's time follows the dispatch host's round trip to
@@ -120,7 +126,7 @@ verification:
     artifacts: ["test-results/quick/"]
   full:
     adapter: command
-    args: [".aidev/run-checks.sh", "full", "shellcheck", "sql-registered", "rewriter-map", "install", "sync", "parallel", "parity", "regression", "maintenance", "tavern", "rewriter", "reinstall", "registry", "uninstall"]
+    args: [".aidev/run-checks.sh", "full", "shellcheck", "sql-registered", "rewriter-map", "install", "sync", "parallel", "parity", "regression", "maintenance", "tavern", "rewriter", "reinstall", "registry", "tavern-mock", "uninstall"]
     artifacts: ["test-results/full/"]
     timeout: 1800
   baseline:
@@ -129,7 +135,7 @@ verification:
     artifacts: ["test-results/baseline/"]
   canary:
     adapter: command
-    args: [".aidev/run-checks.sh", "canary", "shellcheck", "sql-registered", "rewriter-map", "install", "sync", "parallel", "parity", "regression", "maintenance", "tavern", "rewriter", "reinstall", "registry", "uninstall"]
+    args: [".aidev/run-checks.sh", "canary", "shellcheck", "sql-registered", "rewriter-map", "install", "sync", "parallel", "parity", "regression", "maintenance", "tavern", "rewriter", "reinstall", "registry", "tavern-mock", "uninstall"]
     artifacts: ["test-results/canary/"]
     timeout: 1800
   # There is no coverage measurement for SQL; `coverage` runs the tree-wide checks
