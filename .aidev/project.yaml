@@ -141,6 +141,60 @@ verification:
     stack: false
     artifacts: ["test-results/coverage/"]
 
+# The images GitLab CI builds today (scripts/ci-helpers/build_instance.sh), published
+# by AIDEV on every promote to the integration branch as `<repository>:<sha8>`, the tag
+# `aidev stack rebuild` and the perf stacks resolve. CI's image jobs stay until a promote
+# has published through this path.
+#
+# `inputs` are what each Dockerfile COPYs (the main image's version-calculcation stage
+# copies the whole context, but only endpoints/ and the version SQL leave it), so a
+# promote touching none of them re-tags the previous digest instead of building. The
+# main image names its commit through `stamp_env`, which install_app.sh writes into the
+# version table; a build arg would go stale on a reused image. API_VERSION is not passed:
+# CI takes it from `git describe --tags`, which a publish cannot compute, so the published
+# OpenAPI version is the Dockerfile default 0.0.0-dev. The other CI build args are OCI
+# labels only and stay unset. No `stable` channel: develop is reached by merge request.
+publish:
+  images:
+    - name: balance-tracker
+      repository: registry.gitlab.syncad.com/hive/balance_tracker
+      dockerfile: Dockerfile
+      context: .
+      target: full
+      args:
+        GIT_CURRENT_BRANCH: ${AIDEV_COMMIT_BRANCH}
+      inputs:
+        - Dockerfile
+        - .dockerignore
+        - scripts/install_app.sh
+        - scripts/uninstall_app.sh
+        - scripts/process_blocks.sh
+        - scripts/btracker_parallel.py
+        - scripts/generate_version_sql.sh
+        - db
+        - backend
+        - endpoints
+        - tests/mocks
+        - docker/scripts/block-processing-healthcheck.sh
+        - docker/scripts/docker_entrypoint.sh
+      stamp_env: {BTRACKER_GIT_HASH: "${AIDEV_COMMIT_SHA}"}
+    - name: postgrest-rewriter
+      repository: registry.gitlab.syncad.com/hive/balance_tracker/postgrest-rewriter
+      dockerfile: Dockerfile.rewriter
+      context: .
+      args:
+        GIT_CURRENT_BRANCH: ${AIDEV_COMMIT_BRANCH}
+      inputs:
+        - Dockerfile.rewriter
+        - .dockerignore
+        - docker/balance_tracker_nginx.conf.template
+        - docker/rewriter_entrypoint.sh
+        - endpoints/rewrite_rules.conf
+        - endpoints/rpc_arguments.lua
+  channels:
+    integration: integration
+  credentials: hive-registry
+
 capabilities: []
 
 # Database queries planned against a captured shape of a full-scale node

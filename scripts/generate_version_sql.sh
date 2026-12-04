@@ -14,6 +14,13 @@ GIT_WORK_TREE=$1
 GIT_DIR=${2:-"$1/.git"}
 
 
+# An AIDEV publish builds from a `git archive` export with no .git; its image names
+# the commit through BTRACKER_GIT_HASH, which install_app.sh applies instead of this file.
+if [ ! -e "$GIT_DIR" ]; then
+  echo "TRUNCATE TABLE version; INSERT INTO version(git_hash) VALUES ('unspecified (built without git; BTRACKER_GIT_HASH not set)');" > "$PATH_TO_SQL_VERSION_FILE"
+  exit 0
+fi
+
 # Use $() instead of legacy backtick notation.
 # Rationale:  https://www.shellcheck.net/wiki/SC2006
 GIT_HASH=$(git --git-dir="$GIT_DIR" --work-tree="$GIT_WORK_TREE" rev-parse HEAD)

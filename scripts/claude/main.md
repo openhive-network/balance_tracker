@@ -380,6 +380,19 @@ SELECT * FROM btracker_endpoints.get_account_balances('gtg');
 
 For HAFBE documentation, see parent repo's `scripts/claude/`.
 
+## Published Images
+
+`.aidev/project.yaml`'s `publish:` section has AIDEV build `hive/balance_tracker` (Dockerfile, target `full`)
+and `hive/balance_tracker/postgrest-rewriter` (Dockerfile.rewriter) on every promote to `aidev/integration`,
+tagged `:<sha8>`. Each image lists its `inputs` (the paths its Dockerfile COPYs); a promote touching none of
+them re-tags the previous digest. Adding a COPY to either Dockerfile means adding its path to that image's `inputs`.
+
+The publish builds from a `git archive` export with no `.git`, so `scripts/generate_version_sql.sh` writes an
+`unspecified` version file there. The main image names its commit in the `BTRACKER_GIT_HASH` environment
+variable, stamped into the image config per commit; `scripts/install_app.sh` writes it into the `version` table
+and uses `set_version_in_sql.pgsql` only when it is unset. The published OpenAPI version stays `0.0.0-dev`
+(CI's `git describe --tags` has no publish equivalent).
+
 ## Data Model Summary
 
 ### Current State Tables
