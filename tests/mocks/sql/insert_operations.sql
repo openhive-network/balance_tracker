@@ -37,6 +37,10 @@ SET ROLE btracker_owner;
 --   - op_type_id must match hive.operation_types
 --   - Operation body value (inner JSON) is extracted and stored as JSONB
 --   - Operation ID is generated from (block_num, op_pos)
+--   - custom_json operations get custom_json_type_id as HAF ingest sets it: the
+--     hafd.custom_json_types id of the body's "id", registering an id HAF has
+--     not seen yet (with an explicit id, as hived does, so the identity
+--     sequence hived never advances is not used)
 -- -----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION btracker_backend.insert_mock_operations(IN _block_json JSON)
 RETURNS VOID
@@ -44,21 +48,36 @@ LANGUAGE plpgsql
 VOLATILE
 AS
 $BODY$
+DECLARE
+  __custom_json CONSTANT INT := btracker_backend.op_custom_json();
 BEGIN
+  INSERT INTO hafd.custom_json_types(id, custom_json_id) OVERRIDING SYSTEM VALUE
+  SELECT (SELECT COALESCE(max(id), 0) FROM hafd.custom_json_types) + row_number() OVER (ORDER BY n.custom_json_id),
+         n.custom_json_id
+  FROM (
+    SELECT DISTINCT o.body->'value'->>'id' AS custom_json_id
+    FROM json_populate_recordset(NULL::btracker_backend.operation_type, _block_json->'operations') o
+    WHERE o.op_type_id = __custom_json
+      AND NOT EXISTS (SELECT 1 FROM hafd.custom_json_types cjt WHERE cjt.custom_json_id = o.body->'value'->>'id')
+  ) n;
+
   INSERT INTO hafd.operations(
-    id, trx_in_block, op_pos, op_type_id, body_value)
+    id, trx_in_block, op_pos, op_type_id, body_value, custom_json_type_id)
   SELECT
     -- Generate operation ID from block num and operation position
-    hafd.operation_id(block_num, op_pos),
-    trx_in_block,
-    op_pos,
-    op_type_id,
+    hafd.operation_id(o.block_num, o.op_pos),
+    o.trx_in_block,
+    o.op_pos,
+    o.op_type_id,
     -- Extract inner value object from operation body JSON
-    (body::JSONB)->'value'
+    (o.body::JSONB)->'value',
+    cjt.id
   FROM json_populate_recordset(
     NULL::btracker_backend.operation_type,
     _block_json->'operations'
-  );
+  ) o
+  LEFT JOIN hafd.custom_json_types cjt
+    ON o.op_type_id = __custom_json AND cjt.custom_json_id = o.body->'value'->>'id';
 
 END;
 $BODY$;
