@@ -416,6 +416,10 @@ mock_patterns() {
     fi
     bash tests/mocks/install_mock_data.sh --url="$BTRACKER_TEST_DB_URL" || return 1
     last="$(q -Atc "SELECT max_block FROM btracker_backend.get_mock_block_range()")" || return 1
+    # The synced context is attached and forking, so HAF gives it only blocks up to
+    # its own irreversible_block (no hived raises it here), which the mock install
+    # leaves one below the mock range: the driver would wait forever.
+    q -c "UPDATE hafd.contexts SET irreversible_block = $last WHERE name = '$SCHEMA'" > /dev/null || return 1
     process_blocks_to "$last" || return 1
     python3 .aidev/btracker_tavern.py "$out" patterns-mock
 }

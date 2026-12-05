@@ -97,10 +97,9 @@ sandbox:
 # naming that reason. full and canary then run CI's mock-data patterns
 # (tavern-mock: tests/mocks' blocks from 90,000,000 inserted into the clone and
 # processed, then tests/tavern/patterns-mock), after every step that expects the
-# chain to end at block 5,000,000; it reports skipped, naming them, while the
-# shared HAF's consumer may not write the hafd tables the mock install writes
-# (on 2026-12-04 it lacked INSERT on hafd.custom_json_types, hafd.accounts and
-# hafd.applied_hardforks). baseline does not run it: it measures the base tree.
+# chain to end at block 5,000,000; it reports skipped, naming them, where the
+# shared HAF's consumer may not write the hafd tables the mock install writes.
+# baseline does not run it: it measures the base tree.
 # CI's JMeter benchmarks and python api client tests aren't bound; see
 # .aidev/README.md.
 #
@@ -116,8 +115,9 @@ sandbox:
 # spare and stays inside full's 2100s activity ceiling; it is to be
 # re-derived from the preferred hosts' own timings once a re-added `dispatch`
 # has placed a few runs there. Further evidence for that: on 2026-11-02 a full run
-# took 218s and a post-merge canary 193s, both on steem-20. `system` is
-# unbound, so it has no wall to declare.
+# took 218s and a post-merge canary 193s, both on steem-20. tavern-mock adds
+# little: on 2026-12-05 on steem-18 (the shared HAF's host) it took 3s for its
+# 44 cases, after a 123s sync. `system` is unbound, so it has no wall to declare.
 verification:
   quick:
     adapter: command
