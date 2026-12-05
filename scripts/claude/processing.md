@@ -214,7 +214,11 @@ registers the context as a consumer by updating it). For a multi-block batch it 
 same type filter (no copy, no ANALYZE; usable in that transaction only) and passes
 `prefetch_account_clears` a NULL row count, which keeps the clears on the `operations_view` index
 probe. A live block, and any batch the stage does not cover, is copied as before.
-`btracker_reset_batch_table` drops such a view.
+`btracker_reset_batch_table` drops such a view. The view outlives its transaction, and HAF
+dropping the chunk under it (`hive.operation_stage_release`, `DROP TABLE ... CASCADE`) drops it
+in every session that left one, also while that session's own DROP waits for the lock: both
+`btracker_reset_batch_table` and `detach_shared_batch` drop with `IF EXISTS`, so a vanished batch
+view is not an error.
 
 `balance_totals` (one row per NAI: `holders` = accounts with `balance > 0`, `total` =
 `SUM(balance)`) is updated by `process_block_range_balances` in the same statement that
