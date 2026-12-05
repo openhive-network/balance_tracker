@@ -30,7 +30,7 @@ the failure body. `tavern` and `tavern-mock` also write one case per test (`tave
 | `tavern` | `.aidev/btracker_tavern.py`: the tavern pattern tests `tests/tavern/patterns-mainnet` (CI's `pattern-test`) against PostgREST over the clone, configured as `docker/docker-compose.yml`'s `backend-postgrest` (schema `btracker_endpoints`, anonymous role `btracker_user`, extra search path `btracker_app`), 4 xdist workers, run from a copy in `test-results/<suite>/tavern/` (the comparator writes each answer beside its test) |
 | `rewriter` | `.aidev/btracker_rewriter.py`: `tests/rewriter` (CI's `rewriter-test`) through a postgrest-rewriter image built from `Dockerfile.rewriter` in the checkout, 4 xdist workers, one junit case per test in `rewriter.xml`. In AIDEV's gates the image is the rewriter stack's (`sandbox.compose`, `.aidev/rewriter-stack/compose.yml`, below): the step serves PostgREST over the clone in the runtime container and registers it with the stack's `balance-tracker-postgrest`, the forwarder the nginx template proxies to. Without that stack it builds and runs the image itself through a docker daemon, beside a PostgREST container over the clone (`docker/docker-compose-test.yml`'s image, `POSTGREST_IMAGE` overrides it), both on loopback ports the tests must share. With neither it **reports skipped**, the reason in the junit case |
 | `reinstall` | `scripts/install_app.sh` again over the installed, synced schema — an upgrade in place, as CI's `setup-scripts-test` — and the synced block must not move; the history tables' reloptions, reset beforehand, must be back |
-| `tavern-mock` | CI's `pattern-test-with-mock-data` in the clone: `tests/mocks/install_mock_data.sh` (as `haf_shared_consumer`) inserts the mock blocks from block 90,000,000 into `hafd.blocks` and `hafd.operations` (with their `hafd.custom_json_types` ids, the `steem.dao`/`hive.fund` accounts, simulated HF24 and HF26 in `hafd.applied_hardforks`, and `hafd.hive_state`/`hafd.contexts` moved to the mock range), the candidate's block processing runs on top of the synced 5M blocks to the last mock block, and `.aidev/btracker_tavern.py` runs `tests/tavern/patterns-mock` as `tavern` runs the mainnet patterns, one case per test in `tavern-mock.xml`, the answers kept in `test-results/<suite>/tavern/patterns-mock/`. The clone keeps the mock blocks, so it comes after every step that expects the chain to end at block 5,000,000 (`tavern`, `rewriter`, `reinstall`, `registry`) and before `uninstall`. Where the consumer may not write one of those tables it **reports skipped**, naming the missing privileges (below) |
+| `tavern-mock` | CI's `pattern-test-with-mock-data` in the clone: `tests/mocks/install_mock_data.sh` (as `haf_shared_consumer`) inserts the mock blocks from block 90,000,000 into `hafd.blocks` and `hafd.operations` (with their `hafd.custom_json_types` ids, the `steem.dao`/`hive.fund` accounts, simulated HF24 and HF26 in `hafd.applied_hardforks`, and `hafd.hive_state`/`hafd.contexts` moved to the mock range), the context's irreversible block is raised to the last mock block (the attached context takes no block past it, and no hived raises it in the clone), the candidate's block processing runs on top of the synced 5M blocks to the last mock block, and `.aidev/btracker_tavern.py` runs `tests/tavern/patterns-mock` as `tavern` runs the mainnet patterns, one case per test in `tavern-mock.xml`, the answers kept in `test-results/<suite>/tavern/patterns-mock/`. The clone keeps the mock blocks, so it comes after every step that expects the chain to end at block 5,000,000 (`tavern`, `rewriter`, `reinstall`, `registry`) and before `uninstall`. Where the consumer may not write one of those tables it **reports skipped**, naming the missing privileges |
 | `uninstall` | `scripts/uninstall_app.sh` (without its role statements), the leftover `btracker_endpoints`/`btracker_backend` schemas dropped, the context and the three schemas checked gone, then `install` again from scratch |
 
 The install steps copy `db/ backend/ endpoints/ scripts/` to a scratch directory and
@@ -98,17 +98,14 @@ and may leave its clone for the provider to reap.
 The checks have the chain up to block 5,000,000 and nothing else. Not covered, and left
 to GitLab CI:
 
-- `tests/tavern/patterns-mock` (CI's `pattern-test-with-mock-data`) while the shared
+- `tests/tavern/patterns-mock` (CI's `pattern-test-with-mock-data`) where the shared
   HAF's consumer may not write the tables `tests/mocks/install_mock_data.sh` writes:
-  `tavern-mock` then reports skipped, naming the missing privileges. On 2026-12-04 the
-  consumer had INSERT on `hafd.blocks` and `hafd.operations` and UPDATE on
-  `hafd.hive_state` and `hafd.contexts`, but no INSERT on `hafd.custom_json_types`,
-  `hafd.accounts` or `hafd.applied_hardforks`; the grants are the provider's (haf/haf),
-  and the checks never escalate past the consumer. Behaviour of hardforks after block
-  5,000,000 (HF24 delayed voting, HF25 recurrent transfers, HF26 RC delegations) is
-  tested only by those patterns. CI's mock job also runs
-  `tests/maintenance/cleared_accounts_batch.sql` and `withdraw_delayed_vests.sql` over
-  the mock blocks; `tavern-mock` does not.
+  `tavern-mock` then reports skipped, naming the missing privileges. The grants are the
+  provider's (haf/haf), and the checks never escalate past the consumer. Behaviour of
+  hardforks after block 5,000,000 (HF24 delayed voting, HF25 recurrent transfers, HF26
+  RC delegations) is tested only by those patterns.
+- CI's mock job also runs `tests/maintenance/cleared_accounts_batch.sql` and
+  `withdraw_delayed_vests.sql` over the mock blocks; `tavern-mock` does not.
 - the JMeter `performance-test` and the python API client tests (they need CI's
   generated client).
 
