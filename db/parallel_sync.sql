@@ -427,8 +427,8 @@ LANGUAGE plpgsql VOLATILE
 AS
 $$
 BEGIN
-  DROP VIEW pg_temp._btracker_ops_batch;
-  DROP VIEW pg_temp._btracker_clears_batch;
+  DROP VIEW IF EXISTS pg_temp._btracker_ops_batch;
+  DROP VIEW IF EXISTS pg_temp._btracker_clears_batch;
 END
 $$;
 

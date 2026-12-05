@@ -937,7 +937,11 @@ $$;
  * blocks (~1,000 operations, ~35 pages).
  *
  * A temp view of that name (a batch read from HAF's operation stage,
- * btracker_prefetch_operations) is dropped and never kept.
+ * btracker_prefetch_operations) is dropped and never kept. It outlives the
+ * transaction that read it, and HAF dropping the stage chunk under it
+ * (hive.operation_stage_release, DROP TABLE ... CASCADE in another session) drops
+ * it too, also while this DROP waits for its lock: a view gone by then is not an
+ * error.
  *
  * @param _table  Temp table name
  * @param _keep   Keep an existing table (live, single-block processing);
@@ -956,7 +960,7 @@ DECLARE
   __table REGCLASS := to_regclass('pg_temp.' || quote_ident(_table));
 BEGIN
   IF __table IS NOT NULL AND (SELECT c.relkind FROM pg_class c WHERE c.oid = __table) = 'v' THEN
-    EXECUTE format('DROP VIEW pg_temp.%I', _table);
+    EXECUTE format('DROP VIEW IF EXISTS pg_temp.%I', _table);
     RETURN FALSE;
   END IF;
 
