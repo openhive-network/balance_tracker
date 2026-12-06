@@ -29,11 +29,11 @@ DECLARE
   __savings_history                INT;
   __savings_history_by_day         INT;
   __savings_history_by_month       INT;
-  -- During MASSIVE sync (app indexes not yet created) the by_day/by_month savings
-  -- rollups are deferred: finalize_massive_sync() rebuilds both tables in one
-  -- set-based pass over account_savings_history at the massive->LIVE transition,
-  -- exactly like the balance rollups (see process_balances.sql / bt!383).
-  __maintain_period_rollups BOOLEAN := isIndexesCreated();
+  -- During MASSIVE sync, until the rollups are backfilled, the by_day/by_month
+  -- savings rollups are deferred: finalize_massive_sync_before_forking() rebuilds
+  -- both tables in one set-based pass over account_savings_history, exactly like
+  -- the balance rollups (see process_balances.sql / bt!383).
+  __maintain_period_rollups BOOLEAN := period_rollups_maintained();
 BEGIN
 
 /*
@@ -969,7 +969,7 @@ join_created_at_to_balance_history AS MATERIALIZED (
   JOIN hive.blocks_view bv ON bv.num = rls.source_op_block
                           AND bv.num BETWEEN _from AND _to
   -- One-time filter: while massive sync is running the rollups (this CTE's only
-  -- consumers) are deferred to finalize_massive_sync(), which also skips the
+  -- consumers) are deferred to the finalize backfill, which also skips the
   -- timestamp join entirely for those batches.
   WHERE __maintain_period_rollups
 ),

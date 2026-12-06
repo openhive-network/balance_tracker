@@ -15,10 +15,11 @@ DO $$
 DECLARE
   __serial TEXT := current_setting('btracker_test.serial');
   __parallel TEXT := current_setting('btracker_test.parallel');
-  -- Install bookkeeping (when each repair ran, finalize's own xid) rather than synced state, and
-  -- the concurrent mode's progress rows and staging, which hold nothing once a sync is committed.
+  -- Install bookkeeping (when each repair ran, finalize's own xid, when the rollups were
+  -- backfilled) rather than synced state, and the concurrent mode's progress rows and staging,
+  -- which hold nothing once a sync is committed.
   __skip TEXT[] := ARRAY[
-    'one_off_repairs', 'history_freeze_pending',
+    'one_off_repairs', 'history_freeze_pending', 'period_rollups_backfilled',
     'processor_group_progress', 'shared_batch_marker',
     'shared_batch_ops_0', 'shared_batch_ops_1', 'shared_batch_clears_0', 'shared_batch_clears_1'
   ];

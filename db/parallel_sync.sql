@@ -77,7 +77,10 @@ CREATE TABLE IF NOT EXISTS processor_group_progress
  *   proposal_payments      proposal_payments, proposal_payment_totals
  *
  * Every group reads the batch's operations and balance-clearing ops (the shared
- * staging below) and HAF's tables and views only otherwise. A processor added to
+ * staging below) and HAF's tables and views only otherwise, except that balances
+ * (vests) and savings read period_rollups_backfilled (period_rollups_maintained),
+ * which no group writes: a group maintains its by-day/by-month rollups exactly
+ * when the serial path would, deferring them until the backfill has committed. A processor added to
  * btracker_massive_processing needs a place here, by the same derivation; the
  * equality test (tests/parallel_sync) fails while it has none.
  *

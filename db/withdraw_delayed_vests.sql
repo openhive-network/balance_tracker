@@ -21,7 +21,8 @@ SET ROLE btracker_owner;
  * the table exists a re-run changes nothing.
  *
  * Its index follows the app index lifecycle: registered while massive sync has
- * dropped the others, it is built at finalize; on a finalized install it is built
+ * dropped the others, it is built when HAF restores them (at finalize, or earlier
+ * through finalize_massive_sync_restore_indexes); where they exist it is built
  * here.
  */
 DO $$
