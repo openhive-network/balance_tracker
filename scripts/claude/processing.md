@@ -32,9 +32,17 @@ for the genesis replay, such as the throttled ANALYZE of the history tables, is
 gated on `NOT isIndexesCreated()`, not on the stage name (see #64 and
 `scripts/claude/main.md`, "Synchronization Stages").
 LIVE does not finalize while HAF's own massive sync is still running and the
-context is unfinalized and non-forking: it keeps processing massively instead
+context is non-forking: it keeps processing massively instead
 (`is_massive_sync_pending()`, see `scripts/claude/main.md`, "Processing while
 hived replays").
+
+The by-day/by-month balance and savings rollups are maintained per batch only when
+`period_rollups_maintained()` is true (`__maintain_period_rollups` in
+`process_block_range_balances` and `process_block_range_savings`); before that, massive
+sync defers them to the backfill in `finalize_massive_sync_before_forking()`. An
+embedding application may run that backfill, and `finalize_massive_sync_restore_indexes()`,
+in late massive iterations; massive batches then maintain the rollups as LIVE does (see
+`scripts/claude/main.md`, "Finalization steps and the embedding contract").
 
 The batch's session temp tables (`_btracker_ops_batch`, `_btracker_clears_batch`,
 `_hbd_batch_rows`, `_btracker_vests_batch`, `_rc_delegation_ops`, `_rc_vest_checks`)

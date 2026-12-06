@@ -41,13 +41,15 @@ END
 $f$;
 
 -- An unfinalized context, as the massive sync leaves it: without the app indexes
--- (isIndexesCreated) and non-forking.
+-- (isIndexesCreated), the rollups not backfilled (period_rollups_backfilled) and
+-- non-forking.
 CREATE FUNCTION pg_temp.unfinalize()
 RETURNS VOID LANGUAGE plpgsql
 AS $f$
 BEGIN
   SET LOCAL ROLE btracker_owner;
   DROP INDEX idx_account_balance_nai_balance_idx;
+  DELETE FROM period_rollups_backfilled;
   RESET ROLE;
   UPDATE hafd.contexts SET is_forking = FALSE WHERE name = current_setting('btracker_test.schema');
 END
@@ -140,9 +142,9 @@ BEGIN
 
   PERFORM btracker_process_blocks(__schema, (__next_block, __next_block)::hive.blocks_range, false);
   IF isIndexesCreated() OR hive.app_is_forking(__schema)
-     OR current_setting('btracker.rollups_backfilled', true) IS NOT DISTINCT FROM 'true' THEN
+     OR EXISTS (SELECT FROM period_rollups_backfilled) THEN
     RAISE EXCEPTION 'btracker_process_blocks finalized the context during HAF''s massive sync (indexes %, forking %, rollups backfilled %)',
-      isIndexesCreated(), hive.app_is_forking(__schema), current_setting('btracker.rollups_backfilled', true);
+      isIndexesCreated(), hive.app_is_forking(__schema), EXISTS (SELECT FROM period_rollups_backfilled);
   END IF;
   RAISE NOTICE 'PASS: no finalize in the LIVE stage during HAF''s massive sync';
 

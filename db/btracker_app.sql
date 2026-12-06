@@ -859,6 +859,53 @@ END
 $$;
 
 /**
+ * period_rollups_backfilled
+ * -------------------------
+ * One row once finalize_massive_sync_before_forking() has backfilled the
+ * by-day/by-month balance and savings rollups, inserted in the transaction that
+ * backfills them, so it commits and rolls back with them. Created outside the
+ * context's creation so an upgraded install gets it. Not registered with the
+ * context: a fork never rewinds the backfill, which covers irreversible blocks.
+ */
+CREATE TABLE IF NOT EXISTS period_rollups_backfilled
+(
+  backfilled_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+/**
+ * period_rollups_maintained()
+ * ---------------------------
+ * Whether block processing maintains the by-day/by-month balance and savings
+ * rollups incrementally: once the massive-sync backfill has committed
+ * (period_rollups_backfilled), or once the app indexes exist (an install
+ * finalized before that table existed). Until then massive sync defers them to
+ * finalize_massive_sync_before_forking(). Names its schema as isIndexesCreated()
+ * does.
+ *
+ * @returns TRUE when the rollups are current and kept so per batch
+ */
+DO $$
+DECLARE
+  __schema_name TEXT;
+BEGIN
+  SHOW SEARCH_PATH INTO __schema_name;
+
+  EXECUTE format(
+    $BODY$
+      CREATE OR REPLACE FUNCTION %I.period_rollups_maintained()
+      RETURNS BOOLEAN
+      LANGUAGE 'plpgsql' STABLE
+      AS
+      $f$
+      BEGIN
+        RETURN EXISTS (SELECT FROM %I.period_rollups_backfilled) OR %I.isIndexesCreated();
+      END
+      $f$
+    $BODY$, __schema_name, __schema_name, __schema_name);
+END
+$$;
+
+/**
  * haf_massive_sync_finished()
  * ---------------------------
  * Whether HAF has finished its own massive sync, i.e. rebuilt every core index
@@ -892,7 +939,10 @@ $$;
  *
  * A context already switched to forking was finalized (or, under an embedding
  * application, finalize_massive_sync_before_forking() already ran for it), so
- * finalization must not be held back any more.
+ * finalization must not be held back any more. The app indexes are no sign of
+ * it: an embedding application may restore them in a massive iteration
+ * (finalize_massive_sync_restore_indexes), and switching the context to forking
+ * is still finalize_massive_sync()'s.
  *
  * @param _context_name  HAF context name (typically schema name)
  * @returns TRUE to process massively, FALSE to finalize and process live
@@ -907,8 +957,7 @@ BEGIN
     RETURN TRUE;
   END IF;
 
-  RETURN NOT isIndexesCreated()
-     AND NOT hive.app_is_forking(_context_name)
+  RETURN NOT hive.app_is_forking(_context_name)
      AND NOT haf_massive_sync_finished();
 END
 $$;
@@ -1355,11 +1404,17 @@ $$;
  * finalize_massive_sync() calls this itself, so a standalone balance tracker needs
  * nothing else. An application that EMBEDS the balance tracker and switches the
  * contexts to forking itself (haf_block_explorer does, for both of its contexts
- * together, on the first LIVE block) must call this BEFORE doing so.
+ * together, on the first LIVE block) must call this BEFORE doing so. It may call
+ * it earlier, in a MASSIVE_PROCESSING iteration, in a transaction of its own:
+ * from the commit on, massive batches maintain the rollups incrementally
+ * (period_rollups_maintained), so they stay current until LIVE. Processor
+ * groups (db/parallel_sync.sql) that applied a batch before it, in the same
+ * transaction, committed theirs, and the backfill reads it; a batch begun after
+ * it in that transaction is processed serially (see the lock below).
  *
- * Idempotent: a no-op once finalized (isIndexesCreated), and a no-op the second
- * time within the finalizing transaction (transaction-local marker, which is
- * rolled back together with the backfill if that transaction fails).
+ * Idempotent: a no-op once the backfill has committed or in the transaction that
+ * ran it (period_rollups_backfilled, inserted with the backfill and rolled back
+ * with it if that transaction fails), and once finalized (isIndexesCreated).
  *
  * @param _context_name  HAF context name (typically schema name)
  */
@@ -1370,12 +1425,15 @@ SECURITY DEFINER
 AS
 $$
 BEGIN
-  IF isIndexesCreated() THEN
-    RETURN;  -- Already finalized
+  IF period_rollups_maintained() THEN
+    RETURN;
   END IF;
-
-  IF current_setting('btracker.rollups_backfilled', true) = 'true' THEN
-    RETURN;  -- Already done earlier in this transaction
+  -- Held to commit: begin_parallel_range leaves a range of this transaction to
+  -- the serial path, which sees the marker, instead of processor groups, which
+  -- would not. A concurrent call waits here and then finds the marker.
+  LOCK TABLE period_rollups_backfilled IN EXCLUSIVE MODE;
+  IF period_rollups_maintained() THEN
+    RETURN;
   END IF;
 
   IF hive.app_is_forking(_context_name) AND hive.app_context_is_attached(_context_name) THEN
@@ -1408,8 +1466,8 @@ BEGIN
    * min/max = MIN/MAX over all rows in the period.
    *
    * Runs inside the caller's transaction, so a crash mid-backfill rolls back to
-   * "not finalized" and the next finalize_massive_sync() call redoes it from
-   * scratch -- no partial state to reconcile.
+   * "not backfilled" (period_rollups_backfilled stays empty) and the next call
+   * redoes it from scratch -- no partial state to reconcile.
    */
   RAISE NOTICE 'btracker: backfilling balance_history_by_day...';
   INSERT INTO balance_history_by_day
@@ -1486,7 +1544,44 @@ BEGIN
   GROUP BY d.account, d.nai, date_trunc('month', d.updated_at)
   ORDER BY d.account, d.nai, date_trunc('month', d.updated_at);
 
-  PERFORM set_config('btracker.rollups_backfilled', 'true', true);
+  INSERT INTO period_rollups_backfilled DEFAULT VALUES;
+END
+$$;
+
+/**
+ * finalize_massive_sync_restore_indexes()
+ * ---------------------------------------
+ * Restore the app indexes HAF dropped for massive sync
+ * (hive.app_restore_indexes), after finalize_massive_sync_before_forking(),
+ * which it calls first: once the indexes exist that step is a no-op, so the
+ * backfill and key-order rewrite must have happened before. HAF builds every
+ * registered index, ANALYZEs their tables and requests their freeze vacuum.
+ *
+ * finalize_massive_sync() calls this itself, after switching the context to
+ * forking. An application that EMBEDS the balance tracker may call it earlier,
+ * in a MASSIVE_PROCESSING iteration, in a transaction of its own (the builds
+ * hold SHARE locks, for which begin_parallel_range sends that transaction's
+ * range to the serial path). The remaining massive batches then write indexed
+ * tables, and the context stays non-forking until finalize_massive_sync().
+ *
+ * Idempotent: a no-op once the indexes exist (isIndexesCreated).
+ *
+ * @param _context_name  HAF context name (typically schema name)
+ */
+CREATE OR REPLACE FUNCTION finalize_massive_sync_restore_indexes(_context_name hive.context_name)
+RETURNS VOID
+LANGUAGE 'plpgsql' VOLATILE
+SECURITY DEFINER
+AS
+$$
+BEGIN
+  PERFORM finalize_massive_sync_before_forking(_context_name);
+  IF isIndexesCreated() THEN
+    RETURN;
+  END IF;
+
+  PERFORM hive.app_restore_indexes(_context_name);
+  RAISE NOTICE 'btracker: app indexes restored';
 END
 $$;
 
@@ -1499,11 +1594,16 @@ $$;
  *      freeze vacuum and backfill the deferred rollups
  *      (finalize_massive_sync_before_forking, see there for why it comes first)
  *   2. Enable fork tracking (creates hive_rowid indexes + rewind triggers)
- *   3. Restore app indexes (updates HAF tracking table)
+ *   3. Restore app indexes (finalize_massive_sync_restore_indexes)
  *
- * Called from btracker_process_blocks() at LIVE transition and from
- * CI startup script after bounded replay completes.
- * Safe to call multiple times (idempotent via isIndexesCreated check).
+ * Each step is skipped when it has already been done, so an embedding
+ * application may have run step 1, or steps 1 and 3, in earlier massive
+ * iterations, each committed on its own, or switched the context to forking
+ * itself; this then does what is left, in the order above.
+ *
+ * Called from btracker_process_blocks() on every LIVE block and from the CI
+ * startup script after a bounded replay completes: a no-op once the indexes
+ * exist and the context is forking.
  *
  * @param _context_name  HAF context name (typically schema name)
  */
@@ -1514,20 +1614,22 @@ SECURITY DEFINER
 AS
 $$
 BEGIN
-  IF isIndexesCreated() THEN
+  IF isIndexesCreated() AND hive.app_is_forking(_context_name) THEN
     RETURN;  -- Already finalized
   END IF;
 
   PERFORM finalize_massive_sync_before_forking(_context_name);
 
-  PERFORM hive.app_context_set_forking(_context_name);
-  PERFORM hive.app_restore_indexes(_context_name);
+  IF NOT hive.app_is_forking(_context_name) THEN
+    PERFORM hive.app_context_set_forking(_context_name);
+  END IF;
+  PERFORM finalize_massive_sync_restore_indexes(_context_name);
   RAISE NOTICE 'btracker: massive sync finalized (rollups backfilled + forking + indexes restored)';
 END
 $$;
 
 /*
- * The two finalize functions and retry_history_tables_freeze() run as
+ * The three finalize functions and retry_history_tables_freeze() run as
  * btracker_owner (SECURITY DEFINER) and use unqualified names, so they must not resolve them through the caller's
  * search_path: a caller could put a schema of its own first and shadow
  * isIndexesCreated() or a table with its own code. Pin it to the schema they are
@@ -1546,6 +1648,7 @@ BEGIN
   __search_path := format('%I, hive, hafd, btracker_backend, pg_catalog, pg_temp', __schema_name);
 
   EXECUTE format('ALTER FUNCTION %I.finalize_massive_sync_before_forking(hive.context_name) SET search_path = %s', __schema_name, __search_path);
+  EXECUTE format('ALTER FUNCTION %I.finalize_massive_sync_restore_indexes(hive.context_name) SET search_path = %s', __schema_name, __search_path);
   EXECUTE format('ALTER FUNCTION %I.finalize_massive_sync(hive.context_name) SET search_path = %s', __schema_name, __search_path);
   EXECUTE format('ALTER FUNCTION %I.retry_history_tables_freeze(hive.context_name) SET search_path = %s', __schema_name, __search_path);
 END
@@ -1632,8 +1735,9 @@ BEGIN
     -- and writer (#64) and leaves no visibility map. Initial sync only: HAF
     -- re-enters MASSIVE_PROCESSING for any catch-up of more than 101 blocks,
     -- and after finalize the tables' autovacuum reloptions keep the statistics
-    -- current. isIndexesCreated() is false exactly until
-    -- finalize_massive_sync() runs.
+    -- current. isIndexesCreated() is false until the app indexes are restored
+    -- (finalize_massive_sync, or earlier finalize_massive_sync_restore_indexes,
+    -- whose hive.app_restore_indexes ANALYZEs both tables).
     IF NOT isIndexesCreated() THEN
       PERFORM analyze_unless_recent('account_balance_history', interval '10 minutes');
       PERFORM analyze_unless_recent('account_vesting_history', interval '10 minutes');

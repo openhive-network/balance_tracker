@@ -116,7 +116,7 @@ LIVE (new blocks 1 at a time, synchronous_commit=ON)
 HAF re-enters MASSIVE_PROCESSING whenever the app falls more than 101 blocks
 behind (restart, stack switch, slow live processing), not only for the initial
 sync. `finalize_massive_sync()` runs once, on the first LIVE call, and
-`isIndexesCreated()` is the marker that it has happened (for its own schema: it names
+`isIndexesCreated()` is the marker that its index restore has happened (for its own schema: it names
 the schema it is installed in, so a standalone schema and hafbe_bal are told apart). Anything that is only
 appropriate for the genesis replay must check that marker rather than the stage
 name. Example: `btracker_process_blocks()` ANALYZEs the history tables (at most
@@ -125,7 +125,43 @@ false; the HAF vacuum request it used to make there ran as `VACUUM FULL ANALYZE`
 under ACCESS EXCLUSIVE and turned each post-restart catch-up into a multi-minute
 outage (#64).
 
-`finalize_massive_sync()` and `finalize_massive_sync_before_forking()` are
+### Finalization steps and the embedding contract
+
+`finalize_massive_sync()` does three steps, each a no-op once done, in this order:
+
+1. `finalize_massive_sync_before_forking()`: key-order rewrite of the balance and
+   savings history, their freeze request, and the backfill of the by-day/by-month
+   balance and savings rollups. Done is a row in `period_rollups_backfilled`
+   (unregistered, so never rewound), inserted in the backfill's transaction: it
+   commits and rolls back with the backfill. Must run before the context is forking
+   (haf#346).
+2. `hive.app_context_set_forking()`, unless the context is already forking.
+3. `finalize_massive_sync_restore_indexes()`: runs step 1 (a no-op once done) and then
+   `hive.app_restore_indexes()` unless `isIndexesCreated()`.
+
+A standalone tracker runs all three in the first LIVE block's transaction. An
+application that embeds it (haf_block_explorer's `hafbe_bal`, hafbe#232) may run
+step 1, then step 3, in late MASSIVE_PROCESSING iterations, each committed on its
+own, and must run step 1 before switching the context to forking itself; the first
+LIVE `finalize_massive_sync()` then does only what is left. What this relies on:
+
+- `period_rollups_maintained()` (the marker, or `isIndexesCreated()` for an install
+  finalized before the marker existed) gates the rollup upserts of
+  `process_block_range_balances` and `process_block_range_savings`, so from step 1's
+  commit on every massive batch, serial or processor group, keeps the rollups as LIVE
+  does. Step 1 holds an EXCLUSIVE lock on the marker table to commit, so
+  `begin_parallel_range` sends a range begun later in that transaction to the serial
+  path, which sees the uncommitted marker.
+- "Finalized" is "forking", not "indexes exist": `is_massive_sync_pending()` keeps an
+  early-restored, non-forking context massive while HAF's own sync runs, and
+  `finalize_massive_sync()` returns early only when both hold.
+- `isIndexesCreated()` still decides what follows the index set: the throttled
+  ANALYZE in `btracker_process_blocks()` stops at step 3 (whose restore ANALYZEs the
+  tables), and the install's index-creating DO blocks build an index where the
+  others exist.
+
+`finalize_massive_sync()`, `finalize_massive_sync_before_forking()` and
+`finalize_massive_sync_restore_indexes()` are
 `SECURITY DEFINER` (they run as btracker_owner). The install pins their
 `search_path` to the schema they are installed in (plus `hive`, `hafd`,
 `btracker_backend`, `pg_catalog`, `pg_temp` last) with `ALTER FUNCTION ... SET`

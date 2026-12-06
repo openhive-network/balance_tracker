@@ -153,12 +153,13 @@ DECLARE
  __balance_history_by_month INT;
  __hbd_interest INT;
  __vests_changes INT;
- -- During MASSIVE sync (app indexes not yet created) the by_day/by_month rollups
- -- are deferred: maintaining them per batch costs window sorts + two upserts on
- -- every batch, while finalize_massive_sync() can rebuild both tables in one
- -- set-based pass over account_balance_history at the massive->LIVE transition.
- -- In LIVE (indexes created) the incremental rollups run as before.
- __maintain_period_rollups BOOLEAN := isIndexesCreated();
+ -- During MASSIVE sync, until the rollups are backfilled, the by_day/by_month
+ -- rollups are deferred: maintaining them per batch costs window sorts + two
+ -- upserts on every batch, while finalize_massive_sync_before_forking() can
+ -- rebuild both tables in one set-based pass over account_balance_history.
+ -- From that backfill's commit on (in LIVE, or in the late massive iterations
+ -- of an embedding application that ran it early) they are maintained here.
+ __maintain_period_rollups BOOLEAN := period_rollups_maintained();
 BEGIN
 
 SELECT block_num
@@ -859,7 +860,7 @@ aggregated_balance_history AS MATERIALIZED (
     MAX(balance) OVER w_month_all AS max_balance_month
   FROM join_created_at_to_balance_history
   -- One-time filter: during MASSIVE sync the rollups are deferred to
-  -- finalize_massive_sync() (see __maintain_period_rollups above); emptying this
+  -- the finalize backfill (see __maintain_period_rollups above); emptying this
   -- CTE makes the window sorts and both upserts below no-ops. The HBD interest
   -- accumulator reads join_created_at_to_balance_history directly and is not
   -- affected.
