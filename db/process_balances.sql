@@ -155,11 +155,13 @@ DECLARE
  __vests_changes INT;
  -- During MASSIVE sync, until the rollups are backfilled, the by_day/by_month
  -- rollups are deferred: maintaining them per batch costs window sorts + two
- -- upserts on every batch, while finalize_massive_sync_before_forking() can
- -- rebuild both tables in one set-based pass over account_balance_history.
- -- From that backfill's commit on (in LIVE, or in the late massive iterations
- -- of an embedding application that ran it early) they are maintained here.
- __maintain_period_rollups BOOLEAN := period_rollups_maintained();
+ -- upserts on every batch, while finalize_massive_sync_before_forking_step()
+ -- can rebuild both tables in set-based passes over account_balance_history.
+ -- From a backfill chunk's commit on (in LIVE, or in the late massive iterations
+ -- of an embedding application that runs the chunks early) they are maintained
+ -- here for the accounts it has backfilled, up to __rollups_through.
+ __rollups_through INT := period_rollups_backfilled_through('balance');
+ __maintain_period_rollups BOOLEAN := __rollups_through >= 0;
 BEGIN
 
 SELECT block_num
@@ -789,8 +791,10 @@ join_created_at_to_balance_history AS MATERIALIZED (
   -- One-time filter: with the HBD accumulator moved out of this statement
   -- (btracker_backend.accumulate_hbd_interest), the period rollups are this
   -- CTE's only consumers, so massive batches skip the timestamp join entirely
-  -- (same gating as the savings pipeline).
+  -- (same gating as the savings pipeline). Accounts the chunked backfill has
+  -- not reached yet are left to it.
   WHERE __maintain_period_rollups
+    AND rls.account_id <= __rollups_through
 ),
 
 /*

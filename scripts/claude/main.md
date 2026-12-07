@@ -130,11 +130,12 @@ outage (#64).
 `finalize_massive_sync()` does three steps, each a no-op once done, in this order:
 
 1. `finalize_massive_sync_before_forking()`: key-order rewrite of the balance and
-   savings history, their freeze request, and the backfill of the by-day/by-month
-   balance and savings rollups. Done is a row in `period_rollups_backfilled`
-   (unregistered, so never rewound), inserted in the backfill's transaction: it
-   commits and rolls back with the backfill. Must run before the context is forking
-   (haf#346).
+   savings history, the backfill of the by-day/by-month balance and savings
+   rollups, and the history tables' freeze request. It calls
+   `finalize_massive_sync_before_forking_step()` until that returns FALSE, all in
+   the caller's transaction. Done is a row in `period_rollups_backfilled`
+   (unregistered, so never rewound), inserted by the last chunk: it commits and
+   rolls back with it. Must run before the context is forking (haf#346).
 2. `hive.app_context_set_forking()`, unless the context is already forking.
 3. `finalize_massive_sync_restore_indexes()`: runs step 1 (a no-op once done) and then
    `hive.app_restore_indexes()` unless `isIndexesCreated()`.
@@ -143,15 +144,63 @@ A standalone tracker runs all three in the first LIVE block's transaction. An
 application that embeds it (haf_block_explorer's `hafbe_bal`, hafbe#232) may run
 step 1, then step 3, in late MASSIVE_PROCESSING iterations, each committed on its
 own, and must run step 1 before switching the context to forking itself; the first
-LIVE `finalize_massive_sync()` then does only what is left. What this relies on:
+LIVE `finalize_massive_sync()` then does only what is left. Instead of step 1 in
+one transaction it may call `finalize_massive_sync_before_forking_step()` once per
+transaction, between its batches, until it returns FALSE (hafbe#241).
+
+#### Chunks of `finalize_massive_sync_before_forking_step()`
+
+Each call does one chunk, and the next phase and cursors are kept in
+`period_rollups_backfill_progress` (one row while part way through, unregistered),
+updated in the chunk's transaction: a failed chunk rolls back to its start, and the
+next call, in any process, redoes it. The chunks, in order:
+
+1. CLUSTER `account_balance_history` on a temporary `(account, nai,
+   balance_seq_no)` index (`order_history_table_by_key()`), which is kept;
+2. the same for `account_savings_history`;
+3. balance rollups, one account range per call (`backfill_period_rollups_chunk()`):
+   the accounts after `balance_through` up to the one at
+   `custom.btracker_rollup_backfill_chunk_rows` (default 10M) history rows on,
+   found through the kept index. Their day rows come from their whole history,
+   their month rows from those day rows in the same statement. The day of a row
+   is looked up in a day map kept in the progress row (`day_first_blocks`/`days`,
+   `width_bucket`, extended by every chunk over the blocks added since), not by
+   joining `blocks_view`. The last range drops the index;
+4. the same for the savings rollups (`saving_through`);
+5. the freeze request (`request_history_tables_freeze()`, `history_freeze_pending`),
+   the `period_rollups_backfilled` row, and the progress row deleted. The freeze
+   comes last because a DROP INDEX of chunks 3-4 would wait for a running VACUUM.
+
+Exactness between chunks (option "maintain per account"):
+`period_rollups_backfilled_through(kind)` is every account once
+`period_rollups_maintained()`, else the progress cursor, else -1, and
+`process_block_range_balances` / `_savings` upsert the rollups of the accounts up
+to it. Accounts beyond it get no rollup rows from batches; their chunk later reads
+their whole history, batches' rows included. So the result equals the one-shot
+backfill: it is the same formulas over the same rows, or for accounts done
+earlier the per-batch upserts that LIVE also relies on. Re-aggregating what
+batches touched since each chunk was rejected: it needs a watermark per chunk and
+a second pass over the touched pairs. A batch reads the cursor when it starts, so
+a chunk must not commit while a batch of the context runs in another transaction.
+
+Duration on mainnet (~490M balance-history rows, 1.6M savings): a rollup chunk
+holds about 10M rows. A CLUSTER cannot be split, and that of
+`account_balance_history` may take longer than 5 minutes. With
+`custom.btracker_order_history_by_key` off there is no index to range on, and each
+kind's rollups are one chunk that reads the whole table (the balance one about as
+long as the old one-shot backfill). Every chunk logs its time.
+
+What this relies on:
 
 - `period_rollups_maintained()` (the marker, or `isIndexesCreated()` for an install
-  finalized before the marker existed) gates the rollup upserts of
-  `process_block_range_balances` and `process_block_range_savings`, so from step 1's
-  commit on every massive batch, serial or processor group, keeps the rollups as LIVE
-  does. Step 1 holds an EXCLUSIVE lock on the marker table to commit, so
-  `begin_parallel_range` sends a range begun later in that transaction to the serial
-  path, which sees the uncommitted marker.
+  finalized before the marker existed), through `period_rollups_backfilled_through()`,
+  gates the rollup upserts of `process_block_range_balances` and
+  `process_block_range_savings`, so from step 1's commit on every massive batch,
+  serial or processor group, keeps the rollups as LIVE does (and from each rollup
+  chunk's commit on, for the accounts it did). Every chunk holds an EXCLUSIVE lock
+  on the marker table to commit, so `begin_parallel_range` sends a range begun later
+  in that transaction to the serial path, which sees the uncommitted marker or
+  progress.
 - "Finalized" is "forking", not "indexes exist": `is_massive_sync_pending()` keeps an
   early-restored, non-forking context massive while HAF's own sync runs, and
   `finalize_massive_sync()` returns early only when both hold.
@@ -160,7 +209,8 @@ LIVE `finalize_massive_sync()` then does only what is left. What this relies on:
   tables), and the install's index-creating DO blocks build an index where the
   others exist.
 
-`finalize_massive_sync()`, `finalize_massive_sync_before_forking()` and
+`finalize_massive_sync()`, `finalize_massive_sync_before_forking()`,
+`finalize_massive_sync_before_forking_step()` and
 `finalize_massive_sync_restore_indexes()` are
 `SECURITY DEFINER` (they run as btracker_owner). The install pins their
 `search_path` to the schema they are installed in (plus `hive`, `hafd`,
@@ -220,17 +270,17 @@ Three things keep them all-visible (#69):
   and again on every install, outside the "context already exists" early return.
 - Never request a HAF vacuum of these tables: HAF runs every request as
   `VACUUM FULL ANALYZE`, a rewrite that drops the visibility map again.
-- `finalize_massive_sync_before_forking()` calls `request_history_tables_freeze()`,
-  which asks HAF for a `'freeze'` request (`VACUUM (FREEZE, ANALYZE)`, run after
-  the finalize transaction commits) when `hive.app_request_table_vacuum` has the
+- The last chunk of `finalize_massive_sync_before_forking_step()` calls
+  `request_history_tables_freeze()`, which asks HAF for a `'freeze'` request
+  (`VACUUM (FREEZE, ANALYZE)`, run after that chunk commits) when `hive.app_request_table_vacuum` has the
   request-kind argument of hive/haf#360, and otherwise skips it with a NOTICE.
   Until HAF has it, the first insert-triggered autovacuum after finalize builds
   the visibility map.
   `account_savings_history`, which finalize also rewrites (below), gets the same
   request.
 - A VACUUM marks a page all-visible only once its rows' xmins are older than
-  every snapshot it waits for. Every history row's xmin is at most the finalize
-  transaction's xid (the massive-sync batches inserted them before it, and
+  every snapshot it waits for. Every history row's xmin is at most the xid of
+  finalize's last chunk (the massive-sync batches inserted them before it, and
   CLUSTER keeps xmins). Right after finalize hived's background `CREATE INDEX
   CONCURRENTLY` builds hold snapshots taken while finalize ran (on steem-20,
   2026-11-18, for 1.5 hours), so HAF's freeze vacuum may complete without
@@ -266,16 +316,19 @@ empty.
 Balance-history pages read `account_balance_history` and `account_savings_history`
 by `(account, nai, balance_seq_no)`, but massive sync inserts them in block order
 across all accounts (about one heap page per row of a page).
-`finalize_massive_sync_before_forking()` calls `order_history_tables_by_key()`,
-which CLUSTERs each table on a temporary `(account, nai, balance_seq_no)` index
-(the registered seq-num indexes are dropped until HAF restores them after
-finalize) and drops it again. CLUSTER rewrites the table in place, keeping the
+The first two chunks of `finalize_massive_sync_before_forking_step()` call
+`order_history_table_by_key()`, which CLUSTERs a table on a temporary `(account,
+nai, balance_seq_no)` index (the registered seq-num indexes are dropped until HAF
+restores them after finalize); the rollup chunks range over that index and the
+last one of the table drops it. Until then massive batches between the chunks
+also maintain it. CLUSTER rewrites the table in place, keeping the
 relation and its HAF registration; never replace a registered table with a sorted
 copy. Both tables are LOGGED: with `wal_level=minimal` (HAF nodes) the rewrite
 of the new relfilenode is fsynced at commit instead of WAL-logged; otherwise it
 writes the whole table to WAL. Each table's time is logged (`btracker: ordered
-... in`). Transient disk until the finalize transaction commits: a copy of each
-table and two builds of its temporary index. Steady-state size is unchanged.
+... in`). Transient disk until the chunk commits: a copy of the table and two
+builds of its temporary index, which then stays until the table's rollups are
+backfilled. Steady-state size is unchanged.
 Before it, finalize logs both tables' `pg_total_relation_size` (`btracker: history
 tables to order by key: ...`), whether or not the reorder runs.
 `tests/maintenance/history_physical_order.sql` checks the order after a sync.

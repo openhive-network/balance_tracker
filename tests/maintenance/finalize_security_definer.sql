@@ -2,6 +2,7 @@
  * finalize_security_definer.sql
  * =============================
  * finalize_massive_sync(), finalize_massive_sync_before_forking(),
+ * finalize_massive_sync_before_forking_step(),
  * finalize_massive_sync_restore_indexes() and retry_history_tables_freeze() run
  * as btracker_owner (SECURITY DEFINER):
  *
@@ -29,7 +30,7 @@ BEGIN
     RAISE EXCEPTION 'expected a finalized schema';
   END IF;
 
-  FOREACH __function IN ARRAY ARRAY['finalize_massive_sync_before_forking', 'finalize_massive_sync_restore_indexes', 'finalize_massive_sync', 'retry_history_tables_freeze'] LOOP
+  FOREACH __function IN ARRAY ARRAY['finalize_massive_sync_before_forking_step', 'finalize_massive_sync_before_forking', 'finalize_massive_sync_restore_indexes', 'finalize_massive_sync', 'retry_history_tables_freeze'] LOOP
     IF EXISTS (
       SELECT 1
       FROM pg_proc p, aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
@@ -55,6 +56,7 @@ BEGIN
     END IF;
   END;
 
+  PERFORM finalize_massive_sync_before_forking_step(__schema);
   PERFORM finalize_massive_sync_before_forking(__schema);
   PERFORM finalize_massive_sync_restore_indexes(__schema);
   PERFORM finalize_massive_sync(__schema);
@@ -62,7 +64,7 @@ BEGIN
   PERFORM set_config('search_path', format('%I, public', __schema), true);
 
   SET LOCAL ROLE btracker_user;
-  FOREACH __function IN ARRAY ARRAY['finalize_massive_sync_before_forking', 'finalize_massive_sync_restore_indexes', 'finalize_massive_sync', 'retry_history_tables_freeze'] LOOP
+  FOREACH __function IN ARRAY ARRAY['finalize_massive_sync_before_forking_step', 'finalize_massive_sync_before_forking', 'finalize_massive_sync_restore_indexes', 'finalize_massive_sync', 'retry_history_tables_freeze'] LOOP
     BEGIN
       EXECUTE format('SELECT %I.%I($1)', __schema, __function) USING __schema;
       RAISE EXCEPTION '%: btracker_user is not refused', __function;

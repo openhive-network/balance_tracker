@@ -906,6 +906,67 @@ END
 $$;
 
 /**
+ * period_rollups_backfill_progress
+ * --------------------------------
+ * At most one row, while finalize_massive_sync_before_forking_step() is part way
+ * through: the phase its next call runs and, per rollup kind, the highest
+ * account whose rollups are backfilled (-1 for none). Also the day map the
+ * rollup chunks group by: the first block of each day (day_first_blocks) and
+ * that day (days), covering blocks up to days_through_block. Each chunk updates
+ * it in its own transaction; the chunk that inserts the period_rollups_backfilled
+ * row deletes it. Not registered with the context, as period_rollups_backfilled.
+ */
+CREATE TABLE IF NOT EXISTS period_rollups_backfill_progress
+(
+  phase              TEXT        NOT NULL CHECK (phase IN ('order_balance_history', 'order_savings_history', 'balance_rollups', 'saving_rollups', 'freeze')),
+  balance_through    INT         NOT NULL DEFAULT -1,
+  saving_through     INT         NOT NULL DEFAULT -1,
+  day_first_blocks   INT[]       NOT NULL DEFAULT '{}',
+  days               TIMESTAMP[] NOT NULL DEFAULT '{}',
+  days_through_block INT         NOT NULL DEFAULT 0
+);
+
+/**
+ * period_rollups_backfilled_through()
+ * -----------------------------------
+ * The highest account id whose by-day/by-month rollups of kind _kind
+ * ('balance' or 'saving') block processing maintains per batch: every account
+ * once period_rollups_maintained(), else the accounts the chunked backfill has
+ * already done (period_rollups_backfill_progress), else none (-1). Accounts above
+ * it are left to a later backfill chunk, which reads their whole history. Names
+ * its schema as isIndexesCreated() does.
+ *
+ * @param _kind  'balance' or 'saving'
+ * @returns the highest maintained account id, -1 when none is
+ */
+DO $$
+DECLARE
+  __schema_name TEXT;
+BEGIN
+  SHOW SEARCH_PATH INTO __schema_name;
+
+  EXECUTE format(
+    $BODY$
+      CREATE OR REPLACE FUNCTION %I.period_rollups_backfilled_through(_kind TEXT)
+      RETURNS INT
+      LANGUAGE 'plpgsql' STABLE
+      AS
+      $f$
+      BEGIN
+        IF %I.period_rollups_maintained() THEN
+          RETURN 2147483647;
+        END IF;
+        RETURN COALESCE(
+          (SELECT CASE _kind WHEN 'balance' THEN p.balance_through WHEN 'saving' THEN p.saving_through END
+           FROM %I.period_rollups_backfill_progress p),
+          -1);
+      END
+      $f$
+    $BODY$, __schema_name, __schema_name, __schema_name);
+END
+$$;
+
+/**
  * haf_massive_sync_finished()
  * ---------------------------
  * Whether HAF has finished its own massive sync, i.e. rebuilt every core index
@@ -1223,8 +1284,7 @@ $$;
  * which the key-order rewrite at finalize leaves without a visibility map.
  * VACUUM cannot run inside the application's transaction, so it goes through
  * HAF's out-of-transaction executor; the request is committed with the caller's
- * transaction and runs after it, once that transaction's ACCESS EXCLUSIVE lock
- * is released.
+ * transaction and runs after it, once that transaction's locks are released.
  *
  * Needs the request kind of hive/haf#360 (a defaulted fourth argument of
  * hive.app_request_table_vacuum(schema, table, interval)). Without it the
@@ -1291,9 +1351,9 @@ $$;
  * Request finalize's freeze vacuum of the history tables once more when it ran
  * too early to set their visibility map.
  *
- * Every history row's xmin is at most the finalize transaction's id, which
- * history_freeze_pending records: the massive-sync batches inserted them before
- * finalize, and the key-order rewrite (CLUSTER) keeps their xmins. VACUUM marks a
+ * Every history row's xmin is at most the id of the transaction of finalize's
+ * last chunk, which history_freeze_pending records: the massive-sync batches
+ * inserted them before it, and the key-order rewrite (CLUSTER) keeps their xmins. VACUUM marks a
  * page all-visible only when its rows' xmins are older than every snapshot still
  * running, and right after finalize hived holds snapshots taken while finalize
  * ran (its background CREATE INDEX CONCURRENTLY builds, for hours on mainnet):
@@ -1356,45 +1416,45 @@ END
 $$;
 
 /**
- * order_history_tables_by_key()
- * -----------------------------
- * Rewrite account_balance_history and account_savings_history in
+ * order_history_table_by_key()
+ * ----------------------------
+ * Rewrite _table (account_balance_history or account_savings_history) in
  * (account, nai, balance_seq_no) order, the order balance-history pages read
- * them in. Massive sync inserts them in block order across all accounts, about
+ * it in. Massive sync inserts it in block order across all accounts, about
  * one heap page per row of a page; in key order a 5000-row history is a few
  * dozen pages.
  *
  * CLUSTER needs an index on the key, and the registered seq-num indexes are
- * dropped during massive sync (HAF restores them after finalize), so each table
- * is clustered on a temporary index that is dropped again. CLUSTER rewrites the
- * table in place under ACCESS EXCLUSIVE, keeping the relation and its HAF
- * registration, and fires no triggers. Both tables are LOGGED: with
- * wal_level=minimal the rewrite of a relfilenode created in the same transaction
- * is fsynced at commit instead of WAL-logged, otherwise it writes the whole table
- * to WAL. CLUSTER keeps the rows' xmins and leaves no visibility map; see
- * request_history_tables_freeze().
+ * dropped during massive sync (HAF restores them after finalize), so the table
+ * is clustered on a temporary index, <table>_key_order_tmp_idx. The index is
+ * kept: the rollup backfill chunks find their account ranges through it
+ * (backfill_period_rollups_chunk), and the chunk that finishes the table's
+ * rollups drops it. CLUSTER rewrites the table in place under ACCESS EXCLUSIVE,
+ * keeping the relation and its HAF registration, and fires no triggers. Both
+ * tables are LOGGED: with wal_level=minimal the rewrite of a relfilenode created
+ * in the same transaction is fsynced at commit instead of WAL-logged, otherwise
+ * it writes the whole table to WAL. CLUSTER keeps the rows' xmins and leaves no
+ * visibility map; see request_history_tables_freeze().
  *
- * Transient disk until commit: a copy of each table and two builds of its
- * temporary index. Each table's time is logged.
+ * One CLUSTER cannot be split into shorter transactions: on mainnet
+ * account_balance_history (~490M rows) may take longer than 5 minutes. Transient
+ * disk until commit: a copy of the table and two builds of its index. The time
+ * is logged.
+ *
+ * @param _table  'account_balance_history' or 'account_savings_history'
  */
-CREATE OR REPLACE FUNCTION order_history_tables_by_key()
+CREATE OR REPLACE FUNCTION order_history_table_by_key(_table TEXT)
 RETURNS VOID
 LANGUAGE 'plpgsql' VOLATILE
 AS
 $$
 DECLARE
-  __table TEXT;
-  __index TEXT;
-  __started TIMESTAMPTZ;
+  __index TEXT := _table || '_key_order_tmp_idx';
+  __started TIMESTAMPTZ := clock_timestamp();
 BEGIN
-  FOREACH __table IN ARRAY ARRAY['account_balance_history', 'account_savings_history'] LOOP
-    __started := clock_timestamp();
-    __index := __table || '_key_order_tmp_idx';
-    EXECUTE format('CREATE INDEX %I ON %I (account, nai, balance_seq_no)', __index, __table);
-    EXECUTE format('CLUSTER %I USING %I', __table, __index);
-    EXECUTE format('DROP INDEX %I', __index);
-    RAISE NOTICE 'btracker: ordered % by (account, nai, balance_seq_no) in %', __table, clock_timestamp() - __started;
-  END LOOP;
+  EXECUTE format('CREATE INDEX %I ON %I (account, nai, balance_seq_no)', __index, _table);
+  EXECUTE format('CLUSTER %I USING %I', _table, __index);
+  RAISE NOTICE 'btracker: ordered % by (account, nai, balance_seq_no) in %', _table, clock_timestamp() - __started;
 END
 $$;
 
@@ -1425,17 +1485,224 @@ END
 $$;
 
 /**
- * finalize_massive_sync_before_forking()
- * --------------------------------------
- * The part of massive-sync finalization that bulk-writes registered tables, and
- * therefore MUST run before the context is switched to forking:
- *   1. Rewrite the balance and savings history in key order
- *      (order_history_tables_by_key, unless history_key_order_enabled() says
- *      off) and request their freeze vacuum
- *   2. Backfill the by-day/by-month balance and savings rollups that are deferred
- *      during massive sync (~70M rows on mainnet)
+ * rollup_backfill_chunk_rows()
+ * ----------------------------
+ * How many history rows one chunk of the rollup backfill aims at: the integer
+ * setting custom.btracker_rollup_backfill_chunk_rows, 10000000 when unset or
+ * empty (on mainnet, ~50 balance chunks). A chunk ends at an account boundary, so
+ * it holds at least this many rows unless it is the last one. Set persistently,
+ * as custom.btracker_order_history_by_key. A value that is not a positive
+ * integer raises.
+ */
+CREATE OR REPLACE FUNCTION rollup_backfill_chunk_rows()
+RETURNS INT
+LANGUAGE 'plpgsql' STABLE
+AS
+$$
+DECLARE
+  __value TEXT := NULLIF(btrim(current_setting('custom.btracker_rollup_backfill_chunk_rows', true)), '');
+  __rows INT;
+BEGIN
+  IF __value IS NULL THEN
+    RETURN 10000000;
+  END IF;
+  BEGIN
+    __rows := __value::INT;
+  EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN
+    __rows := NULL;
+  END;
+  IF __rows IS NULL OR __rows < 1 THEN
+    RAISE EXCEPTION 'btracker: custom.btracker_rollup_backfill_chunk_rows is %, expected a positive integer', quote_literal(__value);
+  END IF;
+  RETURN __rows;
+END
+$$;
+
+/**
+ * extend_rollup_backfill_day_map()
+ * --------------------------------
+ * Extend the day map in period_rollups_backfill_progress over the blocks added
+ * since it was last extended (all blocks the first time). A block's day is
+ * days[width_bucket(block, day_first_blocks)]: block timestamps increase with
+ * the block number (a block must be newer than its predecessor), so each day is
+ * a contiguous block range, and new blocks either continue the last mapped day
+ * or open later ones. The rollup chunks group history rows by it instead of
+ * joining blocks_view, which a chunk of a few accounts would read whole.
+ */
+CREATE OR REPLACE FUNCTION extend_rollup_backfill_day_map()
+RETURNS VOID
+LANGUAGE 'plpgsql' VOLATILE
+AS
+$$
+DECLARE
+  __through INT := (SELECT p.days_through_block FROM period_rollups_backfill_progress p);
+BEGIN
+  -- Dynamic for a plan of the actual block: after the first call it reads a
+  -- few batches' blocks.
+  EXECUTE $q$
+    WITH new_days AS (
+      SELECT date_trunc('day', bv.created_at) AS day, min(bv.num) AS first_block, max(bv.num) AS last_block
+      FROM blocks_view bv
+      WHERE bv.num > $1
+      GROUP BY date_trunc('day', bv.created_at)
+    )
+    UPDATE period_rollups_backfill_progress p
+    SET day_first_blocks = p.day_first_blocks || ARRAY(
+          SELECT n.first_block FROM new_days n
+          WHERE n.day > COALESCE(p.days[cardinality(p.days)], '-infinity') ORDER BY n.first_block),
+        days = p.days || ARRAY(
+          SELECT n.day FROM new_days n
+          WHERE n.day > COALESCE(p.days[cardinality(p.days)], '-infinity') ORDER BY n.first_block),
+        days_through_block = COALESCE((SELECT max(n.last_block) FROM new_days n), p.days_through_block)
+  $q$ USING __through;
+END
+$$;
+
+/**
+ * backfill_period_rollups_chunk()
+ * -------------------------------
+ * One chunk of the by-day/by-month rollup backfill of kind _kind ('balance':
+ * account_balance_history into balance_history_by_day/_by_month, 'saving':
+ * account_savings_history into saving_history_by_day/_by_month): the accounts
+ * after the last one done (period_rollups_backfilled_through) up to the one at
+ * rollup_backfill_chunk_rows() history rows on, whole, or every remaining
+ * account. Their day rows are aggregated from their whole history and their
+ * month rows from those day rows, by the one-shot backfill's formulas:
+ * end-of-period balance = row with the highest balance_seq_no (which
+ * disambiguates multiple balance changes from a single operation, e.g. a
+ * self-transfer) in the period, min/max over the period; a month's closing
+ * balance is its last day's, its min/max the min/max over its days. From this
+ * chunk's commit on, block processing maintains these accounts' rollups per
+ * batch, as it does every account's once the backfill is done, so batches run
+ * between chunks leave them exact; the other accounts' rows are read by a later
+ * chunk.
  *
- * WHY THE ORDER MATTERS: once a context is forking and attached, HAF's rewind
+ * The account ranges are found through the key-order index
+ * (order_history_table_by_key), in which each range is a contiguous run of heap
+ * pages. The chunk that finishes the kind drops the index. Without it
+ * (custom.btracker_order_history_by_key off) the kind is done in one chunk that
+ * reads the whole table: on mainnet the balance chunk then takes about as long
+ * as the one-shot backfill did.
+ *
+ * @param _kind  'balance' or 'saving'
+ * @returns TRUE when it did the kind's last accounts
+ */
+CREATE OR REPLACE FUNCTION backfill_period_rollups_chunk(_kind TEXT)
+RETURNS BOOLEAN
+LANGUAGE 'plpgsql' VOLATILE
+AS
+$$
+DECLARE
+  __history TEXT := CASE _kind WHEN 'balance' THEN 'account_balance_history' WHEN 'saving' THEN 'account_savings_history' END;
+  __index TEXT := __history || '_key_order_tmp_idx';
+  __after INT := period_rollups_backfilled_through(_kind);
+  __through INT;
+  __day_first_blocks INT[];
+  __days TIMESTAMP[];
+  __day_rows BIGINT;
+  __month_rows BIGINT;
+  __started TIMESTAMPTZ := clock_timestamp();
+BEGIN
+  PERFORM extend_rollup_backfill_day_map();
+  SELECT p.day_first_blocks, p.days INTO __day_first_blocks, __days FROM period_rollups_backfill_progress p;
+
+  IF to_regclass(__index) IS NOT NULL THEN
+    EXECUTE format('SELECT h.account FROM %I h WHERE h.account > $1 ORDER BY h.account OFFSET $2 LIMIT 1', __history)
+      INTO __through USING __after, rollup_backfill_chunk_rows();
+  END IF;
+  __through := COALESCE(__through, 2147483647);
+
+  -- Dynamic for a plan of the actual account range.
+  EXECUTE format($q$
+    WITH by_day AS (
+      INSERT INTO %2$I
+        (account, nai, source_op, updated_at, balance, min_balance, max_balance)
+      SELECT
+        h.account,
+        h.nai,
+        (array_agg(h.source_op ORDER BY h.balance_seq_no DESC))[1] AS source_op,
+        h.day                                                      AS updated_at,
+        (array_agg(h.balance ORDER BY h.balance_seq_no DESC))[1]   AS balance,
+        MIN(h.balance)                                             AS min_balance,
+        MAX(h.balance)                                             AS max_balance
+      FROM (
+        SELECT r.account, r.nai, r.source_op, r.balance, r.balance_seq_no,
+               $4[width_bucket(hafd.operation_id_to_block_num(r.source_op), $3)] AS day
+        FROM %1$I r
+        WHERE r.account > $1 AND r.account <= $2
+      ) h
+      GROUP BY h.account, h.nai, h.day
+      ORDER BY h.account, h.nai, h.day
+      RETURNING account, nai, source_op, updated_at, balance, min_balance, max_balance
+    ),
+    by_month AS (
+      INSERT INTO %3$I
+        (account, nai, source_op, updated_at, balance, min_balance, max_balance)
+      SELECT
+        d.account,
+        d.nai,
+        (array_agg(d.source_op ORDER BY d.updated_at DESC))[1] AS source_op,
+        date_trunc('month', d.updated_at)                      AS updated_at,
+        (array_agg(d.balance ORDER BY d.updated_at DESC))[1]   AS balance,
+        MIN(d.min_balance)                                     AS min_balance,
+        MAX(d.max_balance)                                     AS max_balance
+      FROM by_day d
+      GROUP BY d.account, d.nai, date_trunc('month', d.updated_at)
+      ORDER BY d.account, d.nai, date_trunc('month', d.updated_at)
+      RETURNING 1
+    )
+    SELECT (SELECT count(*) FROM by_day), (SELECT count(*) FROM by_month)
+    $q$, __history, _kind || '_history_by_day', _kind || '_history_by_month')
+  INTO __day_rows, __month_rows
+  USING __after, __through, __day_first_blocks, __days;
+
+  IF __through = 2147483647 AND to_regclass(__index) IS NOT NULL THEN
+    EXECUTE format('DROP INDEX %I', __index);
+  END IF;
+  EXECUTE format('UPDATE period_rollups_backfill_progress SET %I = $1', _kind || '_through') USING __through;
+
+  RAISE NOTICE 'btracker: backfilled the % rollups of accounts % to %: % day rows, % month rows in %',
+    _kind, __after + 1, __through, __day_rows, __month_rows, clock_timestamp() - __started;
+  RETURN __through = 2147483647;
+END
+$$;
+
+/**
+ * finalize_massive_sync_before_forking_step()
+ * -------------------------------------------
+ * The part of massive-sync finalization that bulk-writes registered tables, and
+ * therefore MUST run before the context is switched to forking, one chunk per
+ * call. The caller commits between calls and calls again while it returns TRUE.
+ * The chunks, in order:
+ *   1. Rewrite account_balance_history in key order (order_history_table_by_key,
+ *      unless history_key_order_enabled() says off)
+ *   2. The same for account_savings_history
+ *   3. Backfill the by-day/by-month balance rollups that are deferred during
+ *      massive sync (~70M rows on mainnet), one account range per call
+ *      (backfill_period_rollups_chunk)
+ *   4. The same for the savings rollups
+ *   5. Request the history tables' freeze vacuum and insert the
+ *      period_rollups_backfilled row
+ * The freeze is requested last, once the chunks have dropped the key-order
+ * indexes: the DROP INDEX would wait for a running VACUUM of the table.
+ *
+ * Progress is kept in period_rollups_backfill_progress, which a chunk updates in
+ * its transaction: a chunk that fails rolls back to its start, and the next call
+ * (in this process or another) redoes it. Between chunks the rollups stay exact
+ * under massive batches: those maintain the rollups of the accounts already
+ * backfilled (period_rollups_backfilled_through), and a later chunk reads the
+ * rest's whole history, batches' rows included. The final rollups are those of
+ * the one-shot backfill. period_rollups_maintained() turns TRUE with the last
+ * chunk's commit.
+ *
+ * Chunk duration on mainnet: a rollup chunk holds about
+ * rollup_backfill_chunk_rows() history rows. Each key-order rewrite is one
+ * CLUSTER that cannot be split, and that of account_balance_history (~490M
+ * rows) may take longer than 5 minutes; with the key-order rewrite off each
+ * kind's rollups are one chunk instead, the balance one about as long as the
+ * whole one-shot backfill. Every chunk logs its time.
+ *
+ * WHY BEFORE FORKING: once a context is forking and attached, HAF's rewind
  * triggers copy every inserted row into the table's shadow table. Backfilling
  * afterwards pushed all ~70M rollup rows through hafd.shadow_*_balance_history_by_day.
  * They are deleted again one block later, but a shadow table's file never shrinks
@@ -1444,19 +1711,110 @@ $$;
  * block (haf#346). The rows are history up to the last massive-sync block, which
  * is irreversible, so they never need an undo record.
  *
+ * An application that EMBEDS the balance tracker and switches the contexts to
+ * forking itself (haf_block_explorer does) must finish the steps BEFORE doing so;
+ * it may run them in MASSIVE_PROCESSING iterations, each in a transaction of its
+ * own, between its batches. A batch reads the progress when it starts, so a chunk
+ * must not commit while a batch of the context runs in another transaction.
+ * Every chunk holds an EXCLUSIVE lock on period_rollups_backfilled to commit:
+ * begin_parallel_range leaves a range of that transaction to the serial path,
+ * which sees the chunk's progress, instead of processor groups, which would
+ * not; a concurrent call waits for it and then does the next chunk.
+ *
+ * A no-op returning FALSE once the backfill is done (period_rollups_maintained:
+ * the marker, or the app indexes of a finalized install).
+ *
+ * @param _context_name  HAF context name (typically schema name)
+ * @returns TRUE while chunks are left, FALSE once the last one has run
+ */
+CREATE OR REPLACE FUNCTION finalize_massive_sync_before_forking_step(_context_name hive.context_name)
+RETURNS BOOLEAN
+LANGUAGE 'plpgsql' VOLATILE
+SECURITY DEFINER
+AS
+$$
+DECLARE
+  __phase TEXT;
+  __table TEXT;
+BEGIN
+  IF period_rollups_maintained() THEN
+    RETURN FALSE;
+  END IF;
+  LOCK TABLE period_rollups_backfilled IN EXCLUSIVE MODE;
+  IF period_rollups_maintained() THEN
+    RETURN FALSE;
+  END IF;
+
+  IF hive.app_is_forking(_context_name) AND hive.app_context_is_attached(_context_name) THEN
+    RAISE WARNING 'btracker: context % is already forking: the rollup backfill will be copied row by row into the shadow tables and bloat them (haf#346). Finish finalize_massive_sync_before_forking_step() before hive.app_context_set_forking().', _context_name;
+  END IF;
+
+  SELECT p.phase INTO __phase FROM period_rollups_backfill_progress p;
+  IF NOT FOUND THEN
+    RAISE NOTICE 'btracker: history tables to order by key: account_balance_history %, account_savings_history %',
+      pg_size_pretty(pg_total_relation_size('account_balance_history')),
+      pg_size_pretty(pg_total_relation_size('account_savings_history'));
+    __phase := 'order_balance_history';
+    INSERT INTO period_rollups_backfill_progress (phase) VALUES (__phase);
+  END IF;
+
+  CASE __phase
+    WHEN 'order_balance_history', 'order_savings_history' THEN
+      __table := CASE __phase WHEN 'order_balance_history' THEN 'account_balance_history' ELSE 'account_savings_history' END;
+      IF history_key_order_enabled() THEN
+        PERFORM order_history_table_by_key(__table);
+      ELSE
+        RAISE NOTICE 'btracker: custom.btracker_order_history_by_key is off; skipped ordering % by key', __table;
+      END IF;
+      __phase := CASE __phase WHEN 'order_balance_history' THEN 'order_savings_history' ELSE 'balance_rollups' END;
+    WHEN 'balance_rollups' THEN
+      IF backfill_period_rollups_chunk('balance') THEN
+        __phase := 'saving_rollups';
+      END IF;
+    WHEN 'saving_rollups' THEN
+      IF backfill_period_rollups_chunk('saving') THEN
+        __phase := 'freeze';
+      END IF;
+    WHEN 'freeze' THEN
+      PERFORM request_history_tables_freeze(_context_name);
+      -- See retry_history_tables_freeze().
+      IF haf_has_vacuum_request_kind() THEN
+        CREATE TABLE IF NOT EXISTS history_freeze_pending (rewrite_xid XID NOT NULL);
+        DELETE FROM history_freeze_pending;
+        INSERT INTO history_freeze_pending VALUES (pg_current_xact_id()::XID);
+      END IF;
+      DELETE FROM period_rollups_backfill_progress;
+      INSERT INTO period_rollups_backfilled DEFAULT VALUES;
+      RAISE NOTICE 'btracker: by-day/by-month rollups backfilled';
+      RETURN FALSE;
+  END CASE;
+
+  UPDATE period_rollups_backfill_progress SET phase = __phase;
+  RETURN TRUE;
+END
+$$;
+
+/**
+ * finalize_massive_sync_before_forking()
+ * --------------------------------------
+ * All of finalize_massive_sync_before_forking_step() in the caller's
+ * transaction: calls it until it returns FALSE. A failure rolls back every
+ * chunk the transaction ran; chunks committed before by separate calls of the
+ * step are kept, and this does the rest.
+ *
  * finalize_massive_sync() calls this itself, so a standalone balance tracker needs
  * nothing else. An application that EMBEDS the balance tracker and switches the
- * contexts to forking itself (haf_block_explorer does, for both of its contexts
- * together, on the first LIVE block) must call this BEFORE doing so. It may call
- * it earlier, in a MASSIVE_PROCESSING iteration, in a transaction of its own:
- * from the commit on, massive batches maintain the rollups incrementally
- * (period_rollups_maintained), so they stay current until LIVE. Processor
- * groups (db/parallel_sync.sql) that applied a batch before it, in the same
- * transaction, committed theirs, and the backfill reads it; a batch begun after
- * it in that transaction is processed serially (see the lock below).
+ * contexts to forking itself must call this, or finish the step, BEFORE doing
+ * so. It may call it earlier, in a MASSIVE_PROCESSING iteration, in a
+ * transaction of its own: from the commit on, massive batches maintain the
+ * rollups incrementally (period_rollups_maintained), so they stay current until
+ * LIVE. Processor groups (db/parallel_sync.sql) that applied a batch before it,
+ * in the same transaction, committed theirs, and the backfill reads it; a batch
+ * begun after it in that transaction is processed serially (see the step's
+ * lock).
  *
  * Idempotent: a no-op once the backfill has committed or in the transaction that
- * ran it (period_rollups_backfilled, inserted with the backfill and rolled back
+ * ran it (period_rollups_backfilled, inserted with the last chunk and rolled back
  * with it if that transaction fails), and once finalized (isIndexesCreated).
  *
  * @param _context_name  HAF context name (typically schema name)
@@ -1468,126 +1826,8 @@ SECURITY DEFINER
 AS
 $$
 BEGIN
-  IF period_rollups_maintained() THEN
-    RETURN;
-  END IF;
-  -- Held to commit: begin_parallel_range leaves a range of this transaction to
-  -- the serial path, which sees the marker, instead of processor groups, which
-  -- would not. A concurrent call waits here and then finds the marker.
-  LOCK TABLE period_rollups_backfilled IN EXCLUSIVE MODE;
-  IF period_rollups_maintained() THEN
-    RETURN;
-  END IF;
-
-  IF hive.app_is_forking(_context_name) AND hive.app_context_is_attached(_context_name) THEN
-    RAISE WARNING 'btracker: context % is already forking: the rollup backfill will be copied row by row into the shadow tables and bloat them (haf#346). Call finalize_massive_sync_before_forking() before hive.app_context_set_forking().', _context_name;
-  END IF;
-
-  RAISE NOTICE 'btracker: history tables to order by key: account_balance_history %, account_savings_history %',
-    pg_size_pretty(pg_total_relation_size('account_balance_history')),
-    pg_size_pretty(pg_total_relation_size('account_savings_history'));
-  IF history_key_order_enabled() THEN
-    PERFORM order_history_tables_by_key();
-  ELSE
-    RAISE NOTICE 'btracker: custom.btracker_order_history_by_key is off; skipped ordering account_balance_history and account_savings_history by key';
-  END IF;
-
-  PERFORM request_history_tables_freeze(_context_name);
-  -- See retry_history_tables_freeze().
-  IF haf_has_vacuum_request_kind() THEN
-    CREATE TABLE IF NOT EXISTS history_freeze_pending (rewrite_xid XID NOT NULL);
-    DELETE FROM history_freeze_pending;
-    INSERT INTO history_freeze_pending VALUES (pg_current_xact_id()::XID);
-  END IF;
-
-  /*
-   * Backfill the by-day/by-month balance rollups that process_block_range_balances
-   * defers while massive sync is running (see __maintain_period_rollups there).
-   * account_balance_history holds every balance change, so one set-based pass
-   * reproduces exactly what the per-batch incremental upserts would have built:
-   * end-of-period balance = row with the highest source_op in the period,
-   * min/max = MIN/MAX over all rows in the period.
-   *
-   * Runs inside the caller's transaction, so a crash mid-backfill rolls back to
-   * "not backfilled" (period_rollups_backfilled stays empty) and the next call
-   * redoes it from scratch -- no partial state to reconcile.
-   */
-  RAISE NOTICE 'btracker: backfilling balance_history_by_day...';
-  INSERT INTO balance_history_by_day
-    (account, nai, source_op, updated_at, balance, min_balance, max_balance)
-  SELECT
-    h.account,
-    h.nai,
-    -- balance_seq_no is strictly increasing per (account, nai) and disambiguates
-    -- multiple balance changes from a single operation (e.g. a self-transfer
-    -- produces two rows with the same source_op).
-    (array_agg(h.source_op ORDER BY h.balance_seq_no DESC))[1] AS source_op,
-    date_trunc('day', bv.created_at)                           AS updated_at,
-    (array_agg(h.balance ORDER BY h.balance_seq_no DESC))[1]   AS balance,
-    MIN(h.balance)                                        AS min_balance,
-    MAX(h.balance)                                        AS max_balance
-  FROM account_balance_history h
-  JOIN blocks_view bv ON bv.num = hafd.operation_id_to_block_num(h.source_op)
-  GROUP BY h.account, h.nai, date_trunc('day', bv.created_at)
-  ORDER BY h.account, h.nai, date_trunc('day', bv.created_at);
-
-  /*
-   * The month rollup is derivable from the day rollup: a month's closing balance
-   * is its last day's closing balance, and the month min/max is the min/max over
-   * its days' min/max. Aggregating ~day-granularity rows here is far cheaper than
-   * a second pass over account_balance_history.
-   */
-  RAISE NOTICE 'btracker: backfilling balance_history_by_month...';
-  INSERT INTO balance_history_by_month
-    (account, nai, source_op, updated_at, balance, min_balance, max_balance)
-  SELECT
-    d.account,
-    d.nai,
-    (array_agg(d.source_op ORDER BY d.updated_at DESC))[1] AS source_op,
-    date_trunc('month', d.updated_at)                      AS updated_at,
-    (array_agg(d.balance ORDER BY d.updated_at DESC))[1]   AS balance,
-    MIN(d.min_balance)                                     AS min_balance,
-    MAX(d.max_balance)                                     AS max_balance
-  FROM balance_history_by_day d
-  GROUP BY d.account, d.nai, date_trunc('month', d.updated_at)
-  ORDER BY d.account, d.nai, date_trunc('month', d.updated_at);
-
-  /* Savings rollups: same deferral + backfill as the balance rollups above
-   * (see process_savings.sql). account_savings_history holds every savings
-   * balance change; balance_seq_no disambiguates multiple changes from one
-   * operation. */
-  RAISE NOTICE 'btracker: backfilling saving_history_by_day...';
-  INSERT INTO saving_history_by_day
-    (account, nai, source_op, updated_at, balance, min_balance, max_balance)
-  SELECT
-    h.account,
-    h.nai,
-    (array_agg(h.source_op ORDER BY h.balance_seq_no DESC))[1] AS source_op,
-    date_trunc('day', bv.created_at)                           AS updated_at,
-    (array_agg(h.balance ORDER BY h.balance_seq_no DESC))[1]   AS balance,
-    MIN(h.balance)                                             AS min_balance,
-    MAX(h.balance)                                             AS max_balance
-  FROM account_savings_history h
-  JOIN blocks_view bv ON bv.num = hafd.operation_id_to_block_num(h.source_op)
-  GROUP BY h.account, h.nai, date_trunc('day', bv.created_at)
-  ORDER BY h.account, h.nai, date_trunc('day', bv.created_at);
-
-  RAISE NOTICE 'btracker: backfilling saving_history_by_month...';
-  INSERT INTO saving_history_by_month
-    (account, nai, source_op, updated_at, balance, min_balance, max_balance)
-  SELECT
-    d.account,
-    d.nai,
-    (array_agg(d.source_op ORDER BY d.updated_at DESC))[1] AS source_op,
-    date_trunc('month', d.updated_at)                      AS updated_at,
-    (array_agg(d.balance ORDER BY d.updated_at DESC))[1]   AS balance,
-    MIN(d.min_balance)                                     AS min_balance,
-    MAX(d.max_balance)                                     AS max_balance
-  FROM saving_history_by_day d
-  GROUP BY d.account, d.nai, date_trunc('month', d.updated_at)
-  ORDER BY d.account, d.nai, date_trunc('month', d.updated_at);
-
-  INSERT INTO period_rollups_backfilled DEFAULT VALUES;
+  WHILE finalize_massive_sync_before_forking_step(_context_name) LOOP
+  END LOOP;
 END
 $$;
 
@@ -1672,7 +1912,7 @@ END
 $$;
 
 /*
- * The three finalize functions and retry_history_tables_freeze() run as
+ * The four finalize functions and retry_history_tables_freeze() run as
  * btracker_owner (SECURITY DEFINER) and use unqualified names, so they must not resolve them through the caller's
  * search_path: a caller could put a schema of its own first and shadow
  * isIndexesCreated() or a table with its own code. Pin it to the schema they are
@@ -1690,6 +1930,7 @@ BEGIN
   SHOW SEARCH_PATH INTO __schema_name;
   __search_path := format('%I, hive, hafd, btracker_backend, pg_catalog, pg_temp', __schema_name);
 
+  EXECUTE format('ALTER FUNCTION %I.finalize_massive_sync_before_forking_step(hive.context_name) SET search_path = %s', __schema_name, __search_path);
   EXECUTE format('ALTER FUNCTION %I.finalize_massive_sync_before_forking(hive.context_name) SET search_path = %s', __schema_name, __search_path);
   EXECUTE format('ALTER FUNCTION %I.finalize_massive_sync_restore_indexes(hive.context_name) SET search_path = %s', __schema_name, __search_path);
   EXECUTE format('ALTER FUNCTION %I.finalize_massive_sync(hive.context_name) SET search_path = %s', __schema_name, __search_path);
