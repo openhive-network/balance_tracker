@@ -30,10 +30,12 @@ DECLARE
   __savings_history_by_day         INT;
   __savings_history_by_month       INT;
   -- During MASSIVE sync, until the rollups are backfilled, the by_day/by_month
-  -- savings rollups are deferred: finalize_massive_sync_before_forking() rebuilds
-  -- both tables in one set-based pass over account_savings_history, exactly like
-  -- the balance rollups (see process_balances.sql / bt!383).
-  __maintain_period_rollups BOOLEAN := period_rollups_maintained();
+  -- savings rollups are deferred: finalize_massive_sync_before_forking_step()
+  -- rebuilds both tables in set-based passes over account_savings_history,
+  -- exactly like the balance rollups (see process_balances.sql / bt!383), and
+  -- they are maintained here for the accounts it has backfilled.
+  __rollups_through INT := period_rollups_backfilled_through('saving');
+  __maintain_period_rollups BOOLEAN := __rollups_through >= 0;
 BEGIN
 
 /*
@@ -970,8 +972,10 @@ join_created_at_to_balance_history AS MATERIALIZED (
                           AND bv.num BETWEEN _from AND _to
   -- One-time filter: while massive sync is running the rollups (this CTE's only
   -- consumers) are deferred to the finalize backfill, which also skips the
-  -- timestamp join entirely for those batches.
+  -- timestamp join entirely for those batches. Accounts the chunked backfill
+  -- has not reached yet are left to it.
   WHERE __maintain_period_rollups
+    AND rls.account_id <= __rollups_through
 ),
 
 /*

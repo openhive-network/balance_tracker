@@ -36,11 +36,15 @@ context is non-forking: it keeps processing massively instead
 (`is_massive_sync_pending()`, see `scripts/claude/main.md`, "Processing while
 hived replays").
 
-The by-day/by-month balance and savings rollups are maintained per batch only when
-`period_rollups_maintained()` is true (`__maintain_period_rollups` in
-`process_block_range_balances` and `process_block_range_savings`); before that, massive
-sync defers them to the backfill in `finalize_massive_sync_before_forking()`. An
-embedding application may run that backfill, and `finalize_massive_sync_restore_indexes()`,
+The by-day/by-month balance and savings rollups are maintained per batch only for
+the accounts up to `period_rollups_backfilled_through('balance' | 'saving')`
+(`__rollups_through` and `__maintain_period_rollups` in
+`process_block_range_balances` and `process_block_range_savings`): every account
+once `period_rollups_maintained()` is true, the accounts the chunked backfill has
+done while it is part way through, none before. Massive sync defers the others to
+the backfill in `finalize_massive_sync_before_forking_step()` (called in a loop by
+`finalize_massive_sync_before_forking()`). An embedding application may run that
+backfill, one chunk per transaction, and `finalize_massive_sync_restore_indexes()`,
 in late massive iterations; massive batches then maintain the rollups as LIVE does (see
 `scripts/claude/main.md`, "Finalization steps and the embedding contract").
 
