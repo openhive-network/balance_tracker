@@ -1038,6 +1038,13 @@ $$;
  * stage by updating that row, which the driver's transaction holds while it
  * waits for the worker connections of the concurrent sync (begin_parallel_range
  * registers it from the driver's transaction instead).
+ *
+ * Also NULL, with a NOTICE, when the attach fails with "cache lookup failed for
+ * relation": HAF's attach replaces the session's previous staged_operations_<context>
+ * view, and HAF releasing the chunk under it (DROP TABLE ... CASCADE in another
+ * session) can drop that view after the attach resolved it by name. The callers
+ * drop the view at the end of each batch (btracker_detach_haf_stage), so the
+ * attach normally finds none to replace.
  */
 CREATE OR REPLACE FUNCTION btracker_haf_staged_operations(_from INT, _to INT)
 RETURNS REGCLASS
@@ -1066,11 +1073,46 @@ BEGIN
     PERFORM set_config('lock_timeout', __lock_wait, true);
     EXECUTE format('SELECT hive.app_attach_staged_operations(%L, $1, $2)', current_schema()) INTO __stage USING _from, _to;
     PERFORM set_config('lock_timeout', __lock_timeout, true);
-  EXCEPTION WHEN lock_not_available THEN
-    RAISE NOTICE 'btracker: the context row stayed locked, blocks %..% are staged without HAF''s operation stage', _from, _to;
-    RETURN NULL;
+  EXCEPTION
+    WHEN lock_not_available THEN
+      RAISE NOTICE 'btracker: the context row stayed locked, blocks %..% are staged without HAF''s operation stage', _from, _to;
+      RETURN NULL;
+    WHEN internal_error THEN
+      IF SQLERRM NOT LIKE 'cache lookup failed for relation %' THEN
+        RAISE;
+      END IF;
+      RAISE NOTICE 'btracker: a relation of HAF''s operation stage vanished during the attach (%), blocks %..% are staged without it', SQLERRM, _from, _to;
+      RETURN NULL;
   END;
   RETURN __stage;
+END
+$$;
+
+/**
+ * btracker_detach_haf_stage()
+ * ---------------------------
+ * Ends this session's use of HAF's operation stage for the batch: drops
+ * _btracker_ops_batch when it is a view (btracker_prefetch_operations over the
+ * stage) and the view hive.app_attach_staged_operations made,
+ * pg_temp.staged_operations_<context>. Left in place they would outlive the
+ * transaction, and HAF releasing their chunk (DROP TABLE ... CASCADE in another
+ * session) would drop them under the next batch's attach. A view already gone,
+ * also while the DROP waits for that release's lock, is not an error.
+ */
+CREATE OR REPLACE FUNCTION btracker_detach_haf_stage()
+RETURNS VOID
+LANGUAGE plpgsql VOLATILE
+AS
+$$
+DECLARE
+  __stage TEXT := format('pg_temp.%I', 'staged_operations_' || current_schema());
+BEGIN
+  IF (SELECT c.relkind FROM pg_class c WHERE c.oid = to_regclass('pg_temp._btracker_ops_batch')) = 'v' THEN
+    DROP VIEW IF EXISTS pg_temp._btracker_ops_batch;
+  END IF;
+  IF to_regclass(__stage) IS NOT NULL THEN
+    EXECUTE format('DROP VIEW IF EXISTS %s', __stage);
+  END IF;
 END
 $$;
 
@@ -1096,6 +1138,7 @@ $$;
  * (btracker_haf_staged_operations) is not copied: _btracker_ops_batch is then a
  * temp view of the same operations over the stage, usable in this transaction
  * only, and the clears are probed (prefetch_account_clears, given no row count).
+ * The caller drops the views at the end of the batch (btracker_detach_haf_stage).
  *
  * @param _from  First block number in range
  * @param _to    Last block number in range
@@ -1909,6 +1952,8 @@ BEGIN
     RAISE NOTICE 'Btracker processed block range: <%, %> successfully in % s
     ', _from, _to, (extract(epoch FROM __end_ts - __start_ts));
   END IF;
+
+  PERFORM btracker_detach_haf_stage();
 END
 $$;
 
