@@ -335,6 +335,7 @@ BEGIN
     RETURN;
   END IF;
   IF btracker_haf_staged_operations(_first, _last) IS NOT NULL THEN
+    PERFORM btracker_detach_haf_stage();
     RAISE NOTICE 'btracker stage shared staging <%, %>: read from HAF''s operation stage', _first, _last;
     RETURN;
   END IF;
@@ -504,6 +505,8 @@ BEGIN
 
   IF __shared THEN
     PERFORM detach_shared_batch();
+  ELSE
+    PERFORM btracker_detach_haf_stage();
   END IF;
   INSERT INTO processor_group_progress (group_name, first_block, last_block)
   VALUES (_group, _first, _last)
@@ -533,7 +536,9 @@ $$;
  * context as a consumer of the stage in the transaction that holds its row in
  * hafd.contexts, which a worker cannot do (it would wait for this transaction),
  * and keeps the chunks covering the range from being dropped while the groups
- * read them.
+ * read them. The view it made is dropped at once (btracker_detach_haf_stage):
+ * the registration and the attach's locks on the chunks last until the driver's
+ * transaction ends without it.
  */
 CREATE OR REPLACE FUNCTION begin_parallel_range(_first INT, _last INT)
 RETURNS BOOLEAN
@@ -566,6 +571,7 @@ BEGIN
   -- Session-scoped, as btracker_massive_processing sets it.
   PERFORM set_config('synchronous_commit', 'OFF', false);
   PERFORM btracker_haf_staged_operations(_first, _last);
+  PERFORM btracker_detach_haf_stage();
   RETURN TRUE;
 END
 $$;

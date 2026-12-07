@@ -227,6 +227,17 @@ dropping the chunk under it (`hive.operation_stage_release`, `DROP TABLE ... CAS
 in every session that left one, also while that session's own DROP waits for the lock: both
 `btracker_reset_batch_table` and `detach_shared_batch` drop with `IF EXISTS`, so a vanished batch
 view is not an error.
+HAF's own view, `pg_temp.staged_operations_<context>`, is left by every attach and replaced by the
+next one (`CREATE OR REPLACE`), which fails with `cache lookup failed for relation` when the
+release drops it in between (#174). So every attach ends with `btracker_detach_haf_stage()`, which
+drops `_btracker_ops_batch` when it is a view and then `staged_operations_<context>`, both
+`IF EXISTS`: at the end of `btracker_massive_processing` and of a group's
+`process_processor_group` that did not read a slot, and right after the attach in
+`stage_shared_batch` and `begin_parallel_range` (the driver's attach locks the chunks until its
+transaction ends without the view). `btracker_haf_staged_operations` also returns NULL, with a
+NOTICE, when the attach fails with that error (SQLSTATE `XX000`, re-raised for any other
+message), so the batch is copied as when the context row stays locked.
+`tests/maintenance/stage_view_vanished.sql` covers both against a test double of the attach.
 
 `balance_totals` (one row per NAI: `holders` = accounts with `balance > 0`, `total` =
 `SUM(balance)`) is updated by `process_block_range_balances` in the same statement that
