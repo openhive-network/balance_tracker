@@ -89,15 +89,15 @@ SET ROLE btracker_owner;
  * set_history_tables_insert_only_reloptions()
  * -------------------------------------------
  * Autovacuum settings for the insert-only history tables. After sync
- * account_balance_history is rewritten in key order (CLUSTER) and left without a
- * visibility map, and the default insert trigger (1000 + 0.2 * reltuples) is then never reached by live sync:
+ * account_balance_history is rewritten in key order (order_history_table_by_key_step)
+ * and left without a visibility map, and the default insert trigger (1000 + 0.2 * reltuples) is then never reached by live sync:
  * a fixed insert threshold makes autovacuum visit them every day or two,
  * freeze_min_age = 0 freezes each page on that first visit (so the
  * anti-wraparound pass can skip it), and a fixed analyze threshold keeps the
  * planner statistics current.
  *
  * Idempotent and metadata-only (ShareUpdateExclusiveLock); the reloptions live
- * in pg_class and survive CLUSTER and VACUUM FULL rewrites.
+ * in pg_class and survive CLUSTER, VACUUM FULL and TRUNCATE rewrites.
  */
 CREATE OR REPLACE FUNCTION set_history_tables_insert_only_reloptions()
 RETURNS VOID
@@ -912,19 +912,46 @@ $$;
  * through: the phase its next call runs and, per rollup kind, the highest
  * account whose rollups are backfilled (-1 for none). Also the day map the
  * rollup chunks group by: the first block of each day (day_first_blocks) and
- * that day (days), covering blocks up to days_through_block. Each chunk updates
- * it in its own transaction; the chunk that inserts the period_rollups_backfilled
- * row deletes it. Not registered with the context, as period_rollups_backfilled.
+ * that day (days), covering blocks up to days_through_block. While a history
+ * table of an order_* phase is rewritten in key order
+ * (order_history_table_by_key_step), the rewrite's progress: the table's heap
+ * pages when it began (order_heap_pages, NULL before), the pages staged so far
+ * and per staging step, the key ranges (order_parts), whether the table is
+ * truncated and how many ranges are copied back into it, the rows staged and
+ * copied back, and when the rewrite began. Each chunk
+ * updates it in its own transaction; the chunk that inserts the
+ * period_rollups_backfilled row deletes it. Not registered with the context, as
+ * period_rollups_backfilled.
  */
 CREATE TABLE IF NOT EXISTS period_rollups_backfill_progress
 (
-  phase              TEXT        NOT NULL CHECK (phase IN ('order_balance_history', 'order_savings_history', 'balance_rollups', 'saving_rollups', 'freeze')),
-  balance_through    INT         NOT NULL DEFAULT -1,
-  saving_through     INT         NOT NULL DEFAULT -1,
-  day_first_blocks   INT[]       NOT NULL DEFAULT '{}',
-  days               TIMESTAMP[] NOT NULL DEFAULT '{}',
-  days_through_block INT         NOT NULL DEFAULT 0
+  phase                TEXT        NOT NULL CHECK (phase IN ('order_balance_history', 'order_savings_history', 'balance_rollups', 'saving_rollups', 'freeze')),
+  balance_through      INT         NOT NULL DEFAULT -1,
+  saving_through       INT         NOT NULL DEFAULT -1,
+  day_first_blocks     INT[]       NOT NULL DEFAULT '{}',
+  days                 TIMESTAMP[] NOT NULL DEFAULT '{}',
+  days_through_block   INT         NOT NULL DEFAULT 0,
+  order_heap_pages     BIGINT,
+  order_pages_per_step BIGINT,
+  order_staged_pages   BIGINT      NOT NULL DEFAULT 0,
+  order_parts          INT,
+  order_truncated      BOOLEAN     NOT NULL DEFAULT FALSE,
+  order_copied_parts   INT         NOT NULL DEFAULT 0,
+  order_staged_rows    BIGINT      NOT NULL DEFAULT 0,
+  order_copied_rows    BIGINT      NOT NULL DEFAULT 0,
+  order_started_at     TIMESTAMPTZ
 );
+-- An install upgraded part way through finalize has the table without them.
+ALTER TABLE period_rollups_backfill_progress
+  ADD COLUMN IF NOT EXISTS order_heap_pages     BIGINT,
+  ADD COLUMN IF NOT EXISTS order_pages_per_step BIGINT,
+  ADD COLUMN IF NOT EXISTS order_staged_pages   BIGINT      NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS order_parts          INT,
+  ADD COLUMN IF NOT EXISTS order_truncated      BOOLEAN     NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS order_copied_parts   INT         NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS order_staged_rows    BIGINT      NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS order_copied_rows    BIGINT      NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS order_started_at     TIMESTAMPTZ;
 
 /**
  * period_rollups_backfilled_through()
@@ -1353,7 +1380,8 @@ $$;
  *
  * Every history row's xmin is at most the id of the transaction of finalize's
  * last chunk, which history_freeze_pending records: the massive-sync batches
- * inserted them before it, and the key-order rewrite (CLUSTER) keeps their xmins. VACUUM marks a
+ * inserted them before it, and the key-order rewrite either keeps their xmins
+ * (CLUSTER) or gives them those of its earlier chunks (the copy-back). VACUUM marks a
  * page all-visible only when its rows' xmins are older than every snapshot still
  * running, and right after finalize hived holds snapshots taken while finalize
  * ran (its background CREATE INDEX CONCURRENTLY builds, for hours on mainnet):
@@ -1419,27 +1447,23 @@ $$;
  * order_history_table_by_key()
  * ----------------------------
  * Rewrite _table (account_balance_history or account_savings_history) in
- * (account, nai, balance_seq_no) order, the order balance-history pages read
- * it in. Massive sync inserts it in block order across all accounts, about
- * one heap page per row of a page; in key order a 5000-row history is a few
- * dozen pages.
+ * (account, nai, balance_seq_no) order in one transaction, by CLUSTER: what
+ * order_history_table_by_key_step() does instead of its chunked rewrite in a
+ * forking context.
  *
  * CLUSTER needs an index on the key, and the registered seq-num indexes are
  * dropped during massive sync (HAF restores them after finalize), so the table
- * is clustered on a temporary index, <table>_key_order_tmp_idx. The index is
- * kept: the rollup backfill chunks find their account ranges through it
- * (backfill_period_rollups_chunk), and the chunk that finishes the table's
- * rollups drops it. CLUSTER rewrites the table in place under ACCESS EXCLUSIVE,
- * keeping the relation and its HAF registration, and fires no triggers. Both
- * tables are LOGGED: with wal_level=minimal the rewrite of a relfilenode created
- * in the same transaction is fsynced at commit instead of WAL-logged, otherwise
- * it writes the whole table to WAL. CLUSTER keeps the rows' xmins and leaves no
- * visibility map; see request_history_tables_freeze().
+ * is clustered on a temporary index, <table>_key_order_tmp_idx, which the rollup
+ * backfill then ranges over as it does after the chunked rewrite. CLUSTER rewrites the
+ * table in place under ACCESS EXCLUSIVE, keeping the relation and its HAF
+ * registration, and fires no triggers. With wal_level=minimal the rewrite of a
+ * relfilenode created in the same transaction is fsynced at commit instead of
+ * WAL-logged. CLUSTER keeps the rows' xmins and leaves no visibility map; see
+ * request_history_tables_freeze().
  *
- * One CLUSTER cannot be split into shorter transactions: on mainnet
- * account_balance_history (~490M rows) may take longer than 5 minutes. Transient
- * disk until commit: a copy of the table and two builds of its index. The time
- * is logged.
+ * It cannot be split into shorter transactions: on mainnet that of
+ * account_balance_history (~490M rows, 32 GB) took 1h46m. Transient disk until
+ * commit: a copy of the table and two builds of its index. The time is logged.
  *
  * @param _table  'account_balance_history' or 'account_savings_history'
  */
@@ -1455,6 +1479,371 @@ BEGIN
   EXECUTE format('CREATE INDEX %I ON %I (account, nai, balance_seq_no)', __index, _table);
   EXECUTE format('CLUSTER %I USING %I', _table, __index);
   RAISE NOTICE 'btracker: ordered % by (account, nai, balance_seq_no) in %', _table, clock_timestamp() - __started;
+END
+$$;
+
+/**
+ * capture_history_key_order_tail()
+ * --------------------------------
+ * AFTER INSERT statement trigger of a history table while its key-order rewrite
+ * stages it (prepare_history_key_order_copy): copies the statement's rows into
+ * <table>_key_order_tail. The staging steps skip those rows and the last step
+ * of the rewrite appends them, so a row a massive batch inserts between the
+ * staging chunks ends up in the table exactly once, wherever on the heap it
+ * landed. SECURITY DEFINER: whoever inserts into the table may not have
+ * privileges on the tail.
+ */
+CREATE OR REPLACE FUNCTION capture_history_key_order_tail()
+RETURNS TRIGGER
+LANGUAGE 'plpgsql' VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS
+$$
+BEGIN
+  EXECUTE format('INSERT INTO %I.%I SELECT * FROM new_rows', TG_TABLE_SCHEMA, TG_TABLE_NAME || '_key_order_tail');
+  RETURN NULL;
+END
+$$;
+
+/**
+ * drop_history_key_order_copy()
+ * -----------------------------
+ * Drop what a key-order rewrite of _table left before truncating the table
+ * (its capture trigger, tail and staging, whichever exist) and clear the
+ * rewrite's progress. Raises once the table is truncated: the staged rows not
+ * yet copied back are then only in the staging.
+ *
+ * @param _table  'account_balance_history' or 'account_savings_history'
+ */
+CREATE OR REPLACE FUNCTION drop_history_key_order_copy(_table TEXT)
+RETURNS VOID
+LANGUAGE 'plpgsql' VOLATILE
+AS
+$$
+BEGIN
+  IF (SELECT p.order_truncated FROM period_rollups_backfill_progress p) THEN
+    RAISE EXCEPTION 'btracker: % is truncated part way through its key-order rewrite; its staged rows must be copied back first', _table;
+  END IF;
+  -- Only when it exists: DROP TRIGGER locks the table against inserts even then.
+  IF EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = _table::REGCLASS AND t.tgname = _table || '_key_order_capture') THEN
+    EXECUTE format('DROP TRIGGER %I ON %I', _table || '_key_order_capture', _table);
+  END IF;
+  IF to_regclass(_table || '_key_order_tail') IS NOT NULL OR to_regclass(_table || '_key_order_staging') IS NOT NULL THEN
+    EXECUTE format('DROP TABLE IF EXISTS %I, %I', _table || '_key_order_tail', _table || '_key_order_staging');
+  END IF;
+  UPDATE period_rollups_backfill_progress
+  SET order_heap_pages = NULL, order_pages_per_step = NULL, order_staged_pages = 0, order_parts = NULL,
+      order_truncated = FALSE, order_copied_parts = 0, order_staged_rows = 0, order_copied_rows = 0,
+      order_started_at = NULL;
+END
+$$;
+
+/**
+ * prepare_history_key_order_copy()
+ * --------------------------------
+ * First chunk of the key-order rewrite of _table (order_history_table_by_key_step):
+ *   - <table>_key_order_tail and the capture trigger that fills it
+ *     (capture_history_key_order_tail), so every row inserted from this
+ *     chunk's commit on is captured. The pages the table has now
+ *     (order_heap_pages) are the ones the staging steps read: CREATE TRIGGER
+ *     waited for the inserts running, so the rows on any later page are captured;
+ *   - <table>_key_order_staging, partitioned by key into about
+ *     rollup_backfill_chunk_rows() rows each (at most 1000 partitions), the
+ *     bounds taken from a sample of about 10000 pages (TABLESAMPLE SYSTEM);
+ *   - the staging step size: about rollup_backfill_chunk_rows() rows of pages.
+ *
+ * @param _table  'account_balance_history' or 'account_savings_history'
+ */
+CREATE OR REPLACE FUNCTION prepare_history_key_order_copy(_table TEXT)
+RETURNS VOID
+LANGUAGE 'plpgsql' VOLATILE
+AS
+$$
+DECLARE
+  __staging TEXT := _table || '_key_order_staging';
+  __pages BIGINT;
+  __percent FLOAT8;
+  __sampled BIGINT;
+  __rows BIGINT;
+  __parts INT;
+  __bounds TEXT[];
+  __part INT;
+  __started TIMESTAMPTZ := clock_timestamp();
+BEGIN
+  EXECUTE format('CREATE TABLE %I (LIKE %I)', _table || '_key_order_tail', _table);
+  EXECUTE format('CREATE TRIGGER %I AFTER INSERT ON %I REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION capture_history_key_order_tail()',
+    _table || '_key_order_capture', _table);
+
+  __pages := pg_relation_size(_table) / current_setting('block_size')::BIGINT;
+  __percent := LEAST(100, 100.0 * 10000 / GREATEST(__pages, 1));
+  -- The same sample twice (REPEATABLE): the trigger's lock keeps inserts out.
+  EXECUTE format('SELECT count(*) FROM (SELECT DISTINCT h.account, h.nai, h.balance_seq_no FROM %I h TABLESAMPLE SYSTEM ($1) REPEATABLE (0)) s', _table)
+    INTO __sampled USING __percent;
+  __rows := round(__sampled * 100 / __percent);
+  __parts := LEAST(1000, GREATEST(1, ceil(__rows::NUMERIC / rollup_backfill_chunk_rows())), GREATEST(__sampled, 1));
+  EXECUTE format($q$
+    SELECT array_agg(format('%%s, %%s, %%s', s.account, s.nai, s.balance_seq_no) ORDER BY s.n)
+    FROM (SELECT k.account, k.nai, k.balance_seq_no, row_number() OVER (ORDER BY k.account, k.nai, k.balance_seq_no) AS n
+          FROM (SELECT DISTINCT h.account, h.nai, h.balance_seq_no FROM %I h TABLESAMPLE SYSTEM ($1) REPEATABLE (0)) k) s
+    WHERE s.n IN (SELECT i * $2 / $3 + 1 FROM generate_series(1, $3 - 1) i)
+    $q$, _table)
+    INTO __bounds USING __percent, __sampled, __parts;
+  __bounds := COALESCE(__bounds, '{}');
+  __parts := cardinality(__bounds) + 1;
+
+  EXECUTE format('CREATE TABLE %I (LIKE %I) PARTITION BY RANGE (account, nai, balance_seq_no)', __staging, _table);
+  FOR __part IN 0 .. __parts - 1 LOOP
+    EXECUTE format('CREATE TABLE %I PARTITION OF %I FOR VALUES FROM (%s) TO (%s) WITH (autovacuum_enabled = false)',
+      __staging || '_' || __part, __staging,
+      COALESCE(__bounds[__part], 'MINVALUE, MINVALUE, MINVALUE'),
+      COALESCE(__bounds[__part + 1], 'MAXVALUE, MAXVALUE, MAXVALUE'));
+  END LOOP;
+
+  UPDATE period_rollups_backfill_progress
+  SET order_heap_pages = __pages,
+      order_pages_per_step = GREATEST(1, CASE WHEN __rows > 0 THEN floor(rollup_backfill_chunk_rows()::NUMERIC * __pages / __rows) ELSE __pages END),
+      order_staged_pages = 0, order_parts = __parts, order_truncated = FALSE, order_copied_parts = 0,
+      order_staged_rows = 0, order_copied_rows = 0, order_started_at = __started;
+
+  RAISE NOTICE 'btracker: rewriting % in (account, nai, balance_seq_no) order: % pages (%), about % rows, % key ranges, % pages per staging step, prepared in %; transient disk: up to about the table once more until it is truncated',
+    _table, __pages, pg_size_pretty(pg_relation_size(_table)), __rows, __parts,
+    (SELECT p.order_pages_per_step FROM period_rollups_backfill_progress p), clock_timestamp() - __started;
+END
+$$;
+
+/**
+ * stage_history_key_order_copy()
+ * ------------------------------
+ * One staging chunk of the key-order rewrite of _table: the rows on its next
+ * order_pages_per_step pages (a TID range scan) into the staging partitions of
+ * their keys, except those the capture trigger has already put in the tail.
+ *
+ * @param _table  'account_balance_history' or 'account_savings_history'
+ */
+CREATE OR REPLACE FUNCTION stage_history_key_order_copy(_table TEXT)
+RETURNS VOID
+LANGUAGE 'plpgsql' VOLATILE
+AS
+$$
+DECLARE
+  __from BIGINT;
+  __to BIGINT;
+  __pages BIGINT;
+  __rows BIGINT;
+  __started TIMESTAMPTZ := clock_timestamp();
+BEGIN
+  SELECT p.order_staged_pages, LEAST(p.order_heap_pages, p.order_staged_pages + p.order_pages_per_step), p.order_heap_pages
+  INTO __from, __to, __pages
+  FROM period_rollups_backfill_progress p;
+
+  EXECUTE format($q$
+    INSERT INTO %1$I
+    SELECT h.* FROM %2$I h
+    WHERE h.ctid >= $1 AND h.ctid < $2
+      AND NOT EXISTS (SELECT 1 FROM %3$I t WHERE t.account = h.account AND t.nai = h.nai AND t.balance_seq_no = h.balance_seq_no)
+    $q$, _table || '_key_order_staging', _table, _table || '_key_order_tail')
+    USING format('(%s,0)', __from)::TID, format('(%s,0)', __to)::TID;
+  GET DIAGNOSTICS __rows = ROW_COUNT;
+
+  UPDATE period_rollups_backfill_progress
+  SET order_staged_pages = __to, order_staged_rows = order_staged_rows + __rows;
+  RAISE NOTICE 'btracker: staged pages % to % of % (of %) for its key-order rewrite: % rows in %',
+    __from, __to - 1, _table, __pages, __rows, clock_timestamp() - __started;
+END
+$$;
+
+/**
+ * truncate_history_key_order_copy()
+ * ---------------------------------
+ * The chunk of the key-order rewrite of _table after its last staging chunk:
+ * every row of the table is now staged or in the tail, so the capture trigger
+ * is dropped and the table truncated (the relation, its HAF registration,
+ * grants, reloptions, hive_rowid sequence and the views over it stay), and its
+ * key index, <table>_key_order_tmp_idx, created empty for the copy-back to
+ * extend at its right edge.
+ *
+ * @param _table  'account_balance_history' or 'account_savings_history'
+ */
+CREATE OR REPLACE FUNCTION truncate_history_key_order_copy(_table TEXT)
+RETURNS VOID
+LANGUAGE 'plpgsql' VOLATILE
+AS
+$$
+DECLARE
+  __size BIGINT := pg_total_relation_size(_table);
+  __tail_rows BIGINT;
+  __started TIMESTAMPTZ := clock_timestamp();
+BEGIN
+  EXECUTE format('DROP TRIGGER %I ON %I', _table || '_key_order_capture', _table);
+  EXECUTE format('TRUNCATE %I', _table);
+  EXECUTE format('CREATE INDEX %I ON %I (account, nai, balance_seq_no)', _table || '_key_order_tmp_idx', _table);
+  UPDATE period_rollups_backfill_progress SET order_truncated = TRUE;
+  EXECUTE format('SELECT count(*) FROM %I', _table || '_key_order_tail') INTO __tail_rows;
+  RAISE NOTICE 'btracker: truncated % (%) for the copy-back of its % staged rows (%) and % tail rows, in %',
+    _table, pg_size_pretty(__size), (SELECT p.order_staged_rows FROM period_rollups_backfill_progress p),
+    pg_size_pretty((SELECT sum(pg_total_relation_size(i.inhrelid)) FROM pg_inherits i WHERE i.inhparent = (_table || '_key_order_staging')::REGCLASS)),
+    __tail_rows, clock_timestamp() - __started;
+END
+$$;
+
+/**
+ * copy_back_history_key_order_copy()
+ * ----------------------------------
+ * One copy-back chunk of the key-order rewrite of _table: the next staging
+ * partition appended to the table in key order, then dropped. The partitions
+ * are appended in key order, so the copied rows are in key order throughout;
+ * rows massive batches insert between these chunks lie between the ranges.
+ *
+ * @param _table  'account_balance_history' or 'account_savings_history'
+ */
+CREATE OR REPLACE FUNCTION copy_back_history_key_order_copy(_table TEXT)
+RETURNS VOID
+LANGUAGE 'plpgsql' VOLATILE
+AS
+$$
+DECLARE
+  __part INT;
+  __parts INT;
+  __partition TEXT;
+  __rows BIGINT;
+  __started TIMESTAMPTZ := clock_timestamp();
+BEGIN
+  SELECT p.order_copied_parts, p.order_parts INTO __part, __parts FROM period_rollups_backfill_progress p;
+  __partition := _table || '_key_order_staging_' || __part;
+
+  EXECUTE format('INSERT INTO %I SELECT * FROM %I ORDER BY account, nai, balance_seq_no', _table, __partition);
+  GET DIAGNOSTICS __rows = ROW_COUNT;
+  EXECUTE format('DROP TABLE %I', __partition);
+
+  UPDATE period_rollups_backfill_progress
+  SET order_copied_parts = __part + 1, order_copied_rows = order_copied_rows + __rows;
+  RAISE NOTICE 'btracker: copied key range % of % back into % in key order: % rows in %',
+    __part + 1, __parts, _table, __rows, clock_timestamp() - __started;
+END
+$$;
+
+/**
+ * finish_history_key_order_copy()
+ * -------------------------------
+ * Last chunk of the key-order rewrite of _table: the tail (rows inserted while
+ * the table was staged) appended in key order. Fails if fewer or more rows were
+ * copied back than were staged.
+ *
+ * @param _table  'account_balance_history' or 'account_savings_history'
+ */
+CREATE OR REPLACE FUNCTION finish_history_key_order_copy(_table TEXT)
+RETURNS VOID
+LANGUAGE 'plpgsql' VOLATILE
+AS
+$$
+DECLARE
+  __staged BIGINT;
+  __copied BIGINT;
+  __copy_started TIMESTAMPTZ;
+  __tail_rows BIGINT;
+  __started TIMESTAMPTZ := clock_timestamp();
+BEGIN
+  SELECT p.order_staged_rows, p.order_copied_rows, p.order_started_at INTO __staged, __copied, __copy_started
+  FROM period_rollups_backfill_progress p;
+  IF __staged <> __copied THEN
+    RAISE EXCEPTION 'btracker: the key-order rewrite of % staged % rows but copied % back', _table, __staged, __copied;
+  END IF;
+
+  EXECUTE format('INSERT INTO %I SELECT * FROM %I ORDER BY account, nai, balance_seq_no', _table, _table || '_key_order_tail');
+  GET DIAGNOSTICS __tail_rows = ROW_COUNT;
+
+  RAISE NOTICE 'btracker: appended % rows inserted while % was staged, in %; ordered % by (account, nai, balance_seq_no) (% rows) in % since the rewrite began',
+    __tail_rows, _table, clock_timestamp() - __started, _table, __copied + __tail_rows, clock_timestamp() - __copy_started;
+END
+$$;
+
+/**
+ * order_history_table_by_key_step()
+ * ---------------------------------
+ * One chunk of the rewrite of _table (account_balance_history or
+ * account_savings_history) in (account, nai, balance_seq_no) order, the order
+ * balance-history pages read it in. Massive sync inserts it in block order
+ * across all accounts, about one heap page per row of a page; in key order a
+ * 5000-row history is a few dozen pages.
+ *
+ * The table is staged by key range and copied back into itself in key order,
+ * in chunks of about rollup_backfill_chunk_rows() rows, each committed by the
+ * caller (progress in period_rollups_backfill_progress, order_* columns):
+ *   1. prepare_history_key_order_copy: the staging partitions by key range and
+ *      the capture of rows inserted from then on into a tail;
+ *   2. stage_history_key_order_copy, per page range of the table: its rows into
+ *      the staging partitions;
+ *   3. truncate_history_key_order_copy: the table truncated, its key index
+ *      created empty;
+ *   4. copy_back_history_key_order_copy, per partition: its rows appended to
+ *      the table in key order;
+ *   5. finish_history_key_order_copy: the tail appended, then the tail and
+ *      staging dropped (drop_history_key_order_copy).
+ * The relation stays, and with it its HAF registration, grants, reloptions,
+ * hive_rowid sequence and the views over it (other applications' too); its rows
+ * keep their hive_rowid. Massive batches may run between the chunks: a row they
+ * insert before the truncate is captured into the tail, one after it goes into
+ * the table, so each ends up in it once. Between chunks 3 and 5 the table holds
+ * only part of its rows: massive sync does not read it (live processing and
+ * the API do, after finalize). No chunk reads or sorts more than about
+ * rollup_backfill_chunk_rows() rows of the table, except the last, which
+ * appends the rows inserted while the table was staged. A chunk that fails
+ * rolls back to its start, and the next call redoes it.
+ *
+ * In a forking context, checked before the first chunk and before the
+ * truncate, TRUNCATE and the copy-back would go through HAF's rewind triggers
+ * into the shadow table: the table is CLUSTERed in one chunk instead
+ * (order_history_table_by_key) and a rewrite part way through is dropped.
+ *
+ * Both ways the table ends with its key index, <table>_key_order_tmp_idx, which
+ * the rollup backfill chunks range over (backfill_period_rollups_chunk) and the
+ * one that finishes the table's rollups drops. The copied rows get the xmins of
+ * the copy-back chunks, and the table has no visibility map; see
+ * request_history_tables_freeze(). TRUNCATE keeps the column statistics.
+ * Transient disk: the staged rows, up to about the table once more until the
+ * truncate. The staging partitions are LOGGED, as they must survive a crash
+ * between chunks: the rewrite writes about twice the table to WAL, where a
+ * CLUSTER under wal_level=minimal writes none. Each chunk logs its rows and time.
+ *
+ * @param _context_name  HAF context name
+ * @param _table         'account_balance_history' or 'account_savings_history'
+ * @returns TRUE once _table is in key order, FALSE while chunks are left
+ */
+CREATE OR REPLACE FUNCTION order_history_table_by_key_step(_context_name hive.context_name, _table TEXT)
+RETURNS BOOLEAN
+LANGUAGE 'plpgsql' VOLATILE
+AS
+$$
+DECLARE
+  __progress period_rollups_backfill_progress%ROWTYPE;
+BEGIN
+  SELECT * INTO __progress FROM period_rollups_backfill_progress;
+
+  IF (__progress.order_heap_pages IS NULL
+      OR (NOT __progress.order_truncated AND __progress.order_staged_pages >= __progress.order_heap_pages))
+     AND hive.app_is_forking(_context_name) THEN
+    PERFORM drop_history_key_order_copy(_table);
+    RAISE NOTICE 'btracker: context % is forking: ordering % by CLUSTER in one transaction', _context_name, _table;
+    PERFORM order_history_table_by_key(_table);
+    RETURN TRUE;
+  END IF;
+
+  IF __progress.order_heap_pages IS NULL THEN
+    PERFORM prepare_history_key_order_copy(_table);
+  ELSIF __progress.order_staged_pages < __progress.order_heap_pages THEN
+    PERFORM stage_history_key_order_copy(_table);
+  ELSIF NOT __progress.order_truncated THEN
+    PERFORM truncate_history_key_order_copy(_table);
+  ELSIF __progress.order_copied_parts < __progress.order_parts THEN
+    PERFORM copy_back_history_key_order_copy(_table);
+  ELSE
+    PERFORM finish_history_key_order_copy(_table);
+    UPDATE period_rollups_backfill_progress SET order_truncated = FALSE;
+    PERFORM drop_history_key_order_copy(_table);
+    RETURN TRUE;
+  END IF;
+  RETURN FALSE;
 END
 $$;
 
@@ -1487,10 +1876,12 @@ $$;
 /**
  * rollup_backfill_chunk_rows()
  * ----------------------------
- * How many history rows one chunk of the rollup backfill aims at: the integer
- * setting custom.btracker_rollup_backfill_chunk_rows, 10000000 when unset or
- * empty (on mainnet, ~50 balance chunks). A chunk ends at an account boundary, so
- * it holds at least this many rows unless it is the last one. Set persistently,
+ * How many history rows one chunk of the rollup backfill, and one staging or
+ * copy-back chunk of the key-order rewrite (order_history_table_by_key_step), aims
+ * at: the integer setting custom.btracker_rollup_backfill_chunk_rows, 10000000
+ * when unset or empty (on mainnet, ~50 balance chunks of each). A rollup chunk
+ * ends at an account boundary, so it holds at least this many rows unless it
+ * is the last one; the rewrite's chunks are sized from a sample. Set persistently,
  * as custom.btracker_order_history_by_key. A value that is not a positive
  * integer raises.
  */
@@ -1578,7 +1969,7 @@ $$;
  * chunk.
  *
  * The account ranges are found through the key-order index
- * (order_history_table_by_key), in which each range is a contiguous run of heap
+ * (order_history_table_by_key_step), in which each range is a contiguous run of heap
  * pages. The chunk that finishes the kind drops the index. Without it
  * (custom.btracker_order_history_by_key off) the kind is done in one chunk that
  * reads the whole table: on mainnet the balance chunk then takes about as long
@@ -1674,8 +2065,9 @@ $$;
  * therefore MUST run before the context is switched to forking, one chunk per
  * call. The caller commits between calls and calls again while it returns TRUE.
  * The chunks, in order:
- *   1. Rewrite account_balance_history in key order (order_history_table_by_key,
- *      unless history_key_order_enabled() says off)
+ *   1. Rewrite account_balance_history in key order, one chunk per call
+ *      (order_history_table_by_key_step, unless history_key_order_enabled()
+ *      says off before the table is truncated)
  *   2. The same for account_savings_history
  *   3. Backfill the by-day/by-month balance rollups that are deferred during
  *      massive sync (~70M rows on mainnet), one account range per call
@@ -1695,12 +2087,13 @@ $$;
  * the one-shot backfill. period_rollups_maintained() turns TRUE with the last
  * chunk's commit.
  *
- * Chunk duration on mainnet: a rollup chunk holds about
- * rollup_backfill_chunk_rows() history rows. Each key-order rewrite is one
- * CLUSTER that cannot be split, and that of account_balance_history (~490M
- * rows) may take longer than 5 minutes; with the key-order rewrite off each
- * kind's rollups are one chunk instead, the balance one about as long as the
- * whole one-shot backfill. Every chunk logs its time.
+ * Chunk duration on mainnet: a rollup chunk and a key-order rewrite chunk each
+ * hold about rollup_backfill_chunk_rows() history rows; the last chunk of a
+ * table's rewrite appends the rows inserted while it was staged. In a forking
+ * context the table is CLUSTERed in one chunk instead, which for
+ * account_balance_history (~490M rows) took 1h46m. With the
+ * key-order rewrite off each kind's rollups are one chunk instead, the balance
+ * one about as long as the whole one-shot backfill. Every chunk logs its time.
  *
  * WHY BEFORE FORKING: once a context is forking and attached, HAF's rewind
  * triggers copy every inserted row into the table's shadow table. Backfilling
@@ -1761,12 +2154,14 @@ BEGIN
   CASE __phase
     WHEN 'order_balance_history', 'order_savings_history' THEN
       __table := CASE __phase WHEN 'order_balance_history' THEN 'account_balance_history' ELSE 'account_savings_history' END;
-      IF history_key_order_enabled() THEN
-        PERFORM order_history_table_by_key(__table);
-      ELSE
+      -- Once the table is truncated the rewrite must finish: its rows are staged.
+      IF NOT history_key_order_enabled() AND NOT (SELECT p.order_truncated FROM period_rollups_backfill_progress p) THEN
+        PERFORM drop_history_key_order_copy(__table);
         RAISE NOTICE 'btracker: custom.btracker_order_history_by_key is off; skipped ordering % by key', __table;
+        __phase := CASE __phase WHEN 'order_balance_history' THEN 'order_savings_history' ELSE 'balance_rollups' END;
+      ELSIF order_history_table_by_key_step(_context_name, __table) THEN
+        __phase := CASE __phase WHEN 'order_balance_history' THEN 'order_savings_history' ELSE 'balance_rollups' END;
       END IF;
-      __phase := CASE __phase WHEN 'order_balance_history' THEN 'order_savings_history' ELSE 'balance_rollups' END;
     WHEN 'balance_rollups' THEN
       IF backfill_period_rollups_chunk('balance') THEN
         __phase := 'saving_rollups';

@@ -155,8 +155,10 @@ Each call does one chunk, and the next phase and cursors are kept in
 updated in the chunk's transaction: a failed chunk rolls back to its start, and the
 next call, in any process, redoes it. The chunks, in order:
 
-1. CLUSTER `account_balance_history` on a temporary `(account, nai,
-   balance_seq_no)` index (`order_history_table_by_key()`), which is kept;
+1. the key-order rewrite of `account_balance_history`, several calls
+   (`order_history_table_by_key_step()`, see *Physical order* below), which leaves
+   the table with a temporary `(account, nai, balance_seq_no)` index,
+   `<table>_key_order_tmp_idx`;
 2. the same for `account_savings_history`;
 3. balance rollups, one account range per call (`backfill_period_rollups_chunk()`):
    the accounts after `balance_through` up to the one at
@@ -183,9 +185,11 @@ batches touched since each chunk was rejected: it needs a watermark per chunk an
 a second pass over the touched pairs. A batch reads the cursor when it starts, so
 a chunk must not commit while a batch of the context runs in another transaction.
 
-Duration on mainnet (~490M balance-history rows, 1.6M savings): a rollup chunk
-holds about 10M rows. A CLUSTER cannot be split, and that of
-`account_balance_history` may take longer than 5 minutes. With
+Duration on mainnet (~490M balance-history rows, 1.6M savings): a rollup chunk,
+and a staging or copy-back chunk of the key-order rewrite, holds about 10M rows;
+the rewrite's last chunk appends the rows batches inserted while the table was
+staged. In a forking context the table is CLUSTERed in one chunk instead, which
+for `account_balance_history` took 1h46m (steem-20, 2026-12-07). With
 `custom.btracker_order_history_by_key` off there is no index to range on, and each
 kind's rollups are one chunk that reads the whole table (the balance one about as
 long as the old one-shot backfill). Every chunk logs its time.
@@ -281,7 +285,8 @@ Three things keep them all-visible (#69):
 - A VACUUM marks a page all-visible only once its rows' xmins are older than
   every snapshot it waits for. Every history row's xmin is at most the xid of
   finalize's last chunk (the massive-sync batches inserted them before it, and
-  CLUSTER keeps xmins). Right after finalize hived's background `CREATE INDEX
+  the key-order rewrite either keeps their xmins, CLUSTER, or gives them those of
+  its earlier chunks, the copy-back). Right after finalize hived's background `CREATE INDEX
   CONCURRENTLY` builds hold snapshots taken while finalize ran (on steem-20,
   2026-11-18, for 1.5 hours), so HAF's freeze vacuum may complete without
   marking a page (#136). With the request kind, finalize records its own xid in
@@ -316,27 +321,70 @@ empty.
 Balance-history pages read `account_balance_history` and `account_savings_history`
 by `(account, nai, balance_seq_no)`, but massive sync inserts them in block order
 across all accounts (about one heap page per row of a page).
-The first two chunks of `finalize_massive_sync_before_forking_step()` call
-`order_history_table_by_key()`, which CLUSTERs a table on a temporary `(account,
-nai, balance_seq_no)` index (the registered seq-num indexes are dropped until HAF
-restores them after finalize); the rollup chunks range over that index and the
-last one of the table drops it. Until then massive batches between the chunks
-also maintain it. CLUSTER rewrites the table in place, keeping the
-relation and its HAF registration; never replace a registered table with a sorted
-copy. Both tables are LOGGED: with `wal_level=minimal` (HAF nodes) the rewrite
-of the new relfilenode is fsynced at commit instead of WAL-logged; otherwise it
-writes the whole table to WAL. Each table's time is logged (`btracker: ordered
-... in`). Transient disk until the chunk commits: a copy of the table and two
-builds of its temporary index, which then stays until the table's rollups are
-backfilled. Steady-state size is unchanged.
+The first chunks of `finalize_massive_sync_before_forking_step()` rewrite each
+table in key order with `order_history_table_by_key_step()`, one bounded chunk
+per call, progress in the `order_*` columns of `period_rollups_backfill_progress`:
+
+1. prepare (`prepare_history_key_order_copy()`): `<table>_key_order_staging`,
+   partitioned by key into ranges of about
+   `custom.btracker_rollup_backfill_chunk_rows` rows (bounds from a
+   `TABLESAMPLE SYSTEM` sample of about 10000 pages, at most 1000 ranges), and an
+   AFTER INSERT statement trigger `<table>_key_order_capture` (SECURITY DEFINER)
+   that copies every row inserted from then on into `<table>_key_order_tail`. The
+   table's page count now is what the staging reads;
+2. stage, per page range of about that many rows (TID range scan): the rows into
+   the staging partitions, minus those already in the tail;
+3. truncate: the capture trigger dropped, the table truncated and its key index
+   `<table>_key_order_tmp_idx` created empty;
+4. copy back, per staging partition in key order: its rows appended to the table
+   `ORDER BY account, nai, balance_seq_no`, extending the key index at its right
+   edge, and the partition dropped;
+5. finish: the tail appended in key order, tail and staging dropped.
+
+The table stays the same relation: its HAF registration (keyed by name, but also
+its inheritance, hive_rowid sequence, triggers and shadow table), grants,
+reloptions, column statistics, the rows' hive_rowid and the views over it,
+including other applications' (on mainnet `hafsql.balances_history` reads
+`hafbe_bal.account_balance_history`), are untouched. Replacing the table with a
+sorted copy was rejected for that reason: such views can be neither repointed nor
+recreated by btracker_owner. Copying back without staging by key range first was
+rejected because the copy-back of the whole table is one transaction as long as
+the CLUSTER.
+
+Massive batches may run between the chunks: a row inserted before the truncate
+reaches the table through the tail, one inserted after it goes into the table
+directly, so each is in it once. The copied rows end in key order, the rows a
+batch inserted during the staging after them, and rows inserted during the
+copy-back between the ranges. Between the truncate and the finish the table
+holds only part of its rows: massive sync never reads it (hafbe's live
+processing and the API do, after finalize), but an API query in that window sees
+a partial history. A failed chunk rolls back, and the next call redoes it. In a
+forking context, checked before the first chunk and before the truncate (TRUNCATE
+and the copy-back would go through HAF's rewind triggers into the shadow table),
+the step drops a rewrite part way through and CLUSTERs the table on
+`<table>_key_order_tmp_idx` in one transaction instead
+(`order_history_table_by_key()`). Either way the rollup chunks range over
+`<table>_key_order_tmp_idx` and the last one of the table drops it; until then
+massive batches also maintain it.
+
+Each chunk logs its rows and time (`btracker: staged pages ...`, `truncated
+...`, `copied key range ...`, `appended ... rows inserted while ... was staged`,
+the last with the time since the rewrite began). Transient disk: the staged rows,
+up to about the table once more until the truncate. The staging partitions are
+LOGGED, as they must survive a crash between chunks, so the rewrite writes about
+twice the table to WAL even with `wal_level=minimal`, where the one-shot CLUSTER
+wrote none. Steady-state size is unchanged.
 Before it, finalize logs both tables' `pg_total_relation_size` (`btracker: history
 tables to order by key: ...`), whether or not the reorder runs.
-`tests/maintenance/history_physical_order.sql` checks the order after a sync.
+`tests/maintenance/history_physical_order.sql` checks the order after a sync, and
+`tests/maintenance/finalize_chunked.sql` the chunks under batches.
 
 On a host without that headroom, turn the reorder off before (or after a failed)
 finalize; finalize then logs `btracker: custom.btracker_order_history_by_key is
 off; skipped ordering ...` and continues, leaving the tables in
-insertion order (correct, only slower to page). Finalize runs in the block
+insertion order (correct, only slower to page); a rewrite part way through is
+dropped (`drop_history_key_order_copy()`), unless the table is already truncated,
+in which case it finishes. Finalize runs in the block
 processor's session, possibly days after install, so set it persistently on the
 database (or on the processing role with `ALTER ROLE ... SET`); it applies to
 sessions opened afterwards, so restart the block processor. A placeholder setting
@@ -358,8 +406,10 @@ it periodically.
 Upgrading a node synced before this: it gets the order on its next full resync
 (unless `custom.btracker_order_history_by_key` is off, above; check the disk
 headroom for the reorder before starting one),
-or with block processing stopped (about 15 minutes on mainnet under ACCESS
-EXCLUSIVE, needing free space for a copy of the table and its indexes):
+or with block processing stopped, by one CLUSTER per table under ACCESS
+EXCLUSIVE, needing free space for a copy of the table and its indexes (the
+chunked rewrite is finalize's only; the CLUSTER of `account_balance_history` at
+finalize took 1h46m on mainnet, building its index included):
 
 ```sql
 SET ROLE btracker_owner;
